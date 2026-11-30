@@ -17,7 +17,7 @@ gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib  # noqa: E402
 
 APP_ID = "io.github.fmikan.ClaudeView"
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 CONFIG = os.path.join(GLib.get_user_config_dir(), "claude-view")
 STATE = os.path.join(CONFIG, "state.json")
 
@@ -517,12 +517,13 @@ class Window(Adw.ApplicationWindow):
         self.listbox.set_sort_func(lambda a, b: self.flat().index(a.tab) - self.flat().index(b.tab))
         self.listbox.connect("row-selected", lambda _, r: r and r.tab is not self.current and self.select(r.tab))
         add_menu = Gio.Menu()
-        add_menu.append("Claude in folder…", "app.new-claude-in")
+        add_menu.append("Claude in the same folder", "app.new-claude")
         add_menu.append("Claude in a new git worktree", "app.new-worktree")
         add_menu.append("Resume a conversation…", "app.resume")
         add_menu.append("Plain terminal", "app.new-shell")
         add = Adw.SplitButton(icon_name="list-add-symbolic", menu_model=add_menu,
-                              tooltip_text="New Claude tab (Ctrl+Shift+T)", action_name="app.new-claude")
+                              tooltip_text="New Claude tab: choose a folder (Ctrl+Shift+O)",
+                              action_name="app.new-claude-in")
         side_head = Adw.HeaderBar(show_title=False)
         side_head.pack_start(add)
         side = Adw.ToolbarView(content=Gtk.ScrolledWindow(child=self.listbox, hscrollbar_policy=Gtk.PolicyType.NEVER))

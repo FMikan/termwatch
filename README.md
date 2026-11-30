@@ -106,7 +106,7 @@ The first time you open a tab, run `/login` in it and sign in with your Claude a
 | Preferences | `Ctrl+,` |
 
 - Right-click a tab to rename, pin or color it, and drag it to reorder.
-- The arrow next to `+` opens a new session in a folder, in a new git worktree, from a past conversation, or as a plain shell.
+- `+` asks which folder to open Claude in. The arrow next to it opens a session in the same folder, in a new git worktree, from a past conversation, or as a plain shell.
 - `Ctrl+V` goes straight to Claude, so pasting images from the clipboard still works.
 - `claude-view ~/project-a ~/project-b` opens a Claude tab in each folder.
 
