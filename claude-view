@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Claude View: a Linux terminal for Claude Code with vertical tabs, a grid view, live subagent panes and notifications."""
+import glob
 import json
 import math
 import os
@@ -17,7 +18,7 @@ gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib  # noqa: E402
 
 APP_ID = "io.github.fmikan.ClaudeView"
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 CONFIG = os.path.join(GLib.get_user_config_dir(), "claude-view")
 STATE = os.path.join(CONFIG, "state.json")
 
@@ -31,7 +32,8 @@ def hook():
             "tab": os.environ.get("CLAUDE_VIEW_TAB", ""),
             "event": d.get("hook_event_name", ""),
             "kind": d.get("notification_type", ""),
-            "text": q[0].get("question") or d.get("message", ""),
+            "text": q[0].get("question") or d.get("message") or d.get("error_details")
+            or str(d.get("error") or "").replace("_", " "),
             "session": d.get("session_id", ""),
             "source": d.get("source", ""),
             "cwd": d.get("cwd", ""),
@@ -42,7 +44,9 @@ def hook():
             # Agent results come back to Claude as a "prompt" too; seen formats in Claude Code 2.1:
             "auto": str(d.get("prompt", "")).lstrip().startswith(
                 ("<task-notification>", "<agent-message", "Another Claude session sent a message")),
-            "bg": sum(1 for t in d.get("background_tasks") or [] if isinstance(t, dict) and t.get("status") == "running"),
+            # Only agents and workflows wake Claude up again; a dev server or monitor in the background never ends.
+            "bg": sum(1 for t in d.get("background_tasks") or [] if isinstance(t, dict)
+                      and t.get("type") in ("subagent", "workflow") and t.get("status") in ("running", "pending")),
         }
         app = Gio.Application(application_id=APP_ID)
         app.register(None)
@@ -74,7 +78,6 @@ for _p in ("~/.local/bin", "~/.claude/local", "~/.npm-global/bin", "~/bin"):
     if _p not in _path:
         _path.append(_p)
 os.environ["PATH"] = ":".join(_path)
-CLAUDE = shutil.which("claude")
 SOUND = shutil.which("canberra-gtk-play")
 
 _cmd = f"{shlex.quote(sys.executable)} {shlex.quote(os.path.realpath(__file__))} --hook"
@@ -83,6 +86,7 @@ HOOKS = json.dumps({"hooks": {
     "SessionStart": [_h],
     "UserPromptSubmit": [_h],
     "Stop": [_h],
+    "StopFailure": [_h],  # API errors (rate limit, auth) end the turn without Stop
     "Notification": [_h],
     "SubagentStart": [_h],
     "SubagentStop": [_h],
@@ -92,6 +96,10 @@ HOOKS = json.dumps({"hooks": {
 URL_RE = r"(https?|file)://[^\s<>\"'`)\]]+[^\s<>\"'`)\].,:;!?]"
 PCRE2_MULTILINE = 0x00000400
 PCRE2_CASELESS = 0x00000008
+CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")  # control characters, except tab and newline
+# Notification types where Claude is blocked on you; the rest (agent_completed, quota_*, plugin_*) are informational.
+NEEDS_YOU = ("", "permission_prompt", "worker_permission_prompt", "elicitation_dialog", "elicitation_url_dialog",
+             "agent_needs_input", "push_notification", "quota_auto_resume_stale")
 COLORS = [("none", "No color"), ("red", "Red"), ("orange", "Orange"), ("green", "Green"),
           ("blue", "Blue"), ("purple", "Purple")]
 THEMES = [("system", "System", Adw.ColorScheme.DEFAULT), ("dark", "Dark", Adw.ColorScheme.FORCE_DARK),
@@ -134,28 +142,90 @@ def pick_font(widget):
     nerd = sorted(n for n, f in fams.items() if "Nerd Font" in n and f.is_monospace())
     if nerd:
         return Pango.FontDescription.from_string(f"{nerd[0]} 11")
-    try:
-        fd = Pango.FontDescription.from_string(
-            Gio.Settings.new("org.gnome.desktop.interface").get_string("monospace-font-name"))
+    s = gsettings("org.gnome.desktop.interface")
+    if s:
+        fd = Pango.FontDescription.from_string(s.get_string("monospace-font-name"))
         if fd.get_family() in fams and fams[fd.get_family()].is_monospace():
             return fd
-    except Exception:
-        pass
     return Pango.FontDescription.from_string("Monospace 11")
+
+
+def gsettings(schema):
+    """Gio.Settings, or None without the schema (Gio.Settings.new would abort the whole process, not raise)."""
+    src = Gio.SettingsSchemaSource.get_default()
+    return Gio.Settings.new(schema) if src and src.lookup(schema, True) else None
 
 
 def banners_on():
     """GNOME "Do Not Disturb" turns banners off; then we stay quiet too."""
-    try:
-        return Gio.Settings.new("org.gnome.desktop.notifications").get_boolean("show-banners")
-    except Exception:
-        return True
+    s = gsettings("org.gnome.desktop.notifications")
+    return s.get_boolean("show-banners") if s else True
+
+
+def tilde(path):
+    home = GLib.get_home_dir()
+    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+
+
+def ago(t):
+    s = time.time() - t
+    return ("just now" if s < 60 else f"{int(s // 60)} min ago" if s < 3600 else
+            f"{int(s // 3600)} h ago" if s < 86400 else f"{int(s // 86400)} d ago")
+
+
+def recent_sessions(limit=12):
+    """The newest Claude Code conversations in any folder: [{id, cwd, title, mtime}]."""
+    root = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects")
+    files = []
+    for f in glob.glob(os.path.join(glob.escape(root), "*", "*.jsonl")):
+        try:
+            files.append((os.path.getmtime(f), f))
+        except OSError:
+            pass
+    out = []
+    for mtime, f in sorted(files, reverse=True):
+        try:  # titles are appended as the conversation goes; the head and the tail are enough
+            with open(f, "rb") as fh:
+                head = fh.read(65536)
+                fh.seek(max(len(head), os.fstat(fh.fileno()).st_size - 262144))
+                data = head + b"\n" + fh.read()
+        except OSError:
+            continue
+        info = {}
+        for line in data.splitlines():
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue  # a line cut by the head/tail window
+            for k in ("entrypoint", "cwd", "customTitle", "aiTitle", "lastPrompt"):
+                if isinstance(d, dict) and isinstance(d.get(k), str) and d[k]:
+                    # the first folder: Claude files (and resumes) a conversation under the folder it started in
+                    info[k] = info.get(k, d[k]) if k == "cwd" else d[k]
+        title = info.get("customTitle") or info.get("aiTitle") or info.get("lastPrompt", "")
+        title = title.strip().split("\n")[0][:100]
+        if title and info.get("entrypoint") != "sdk-cli" and os.path.isdir(info.get("cwd", "")):
+            out.append({"id": os.path.basename(f).removesuffix(".jsonl"), "cwd": info["cwd"],
+                        "title": title, "mtime": mtime})
+            if len(out) == limit:
+                break
+    return out
+
+
+def unhook(w):
+    """Remove every signal handler and event controller from w and its children."""
+    GObject.signal_handlers_destroy(w)
+    for c in list(w.observe_controllers()):
+        w.remove_controller(c)
+    c = w.get_first_child()
+    while c:
+        unhook(c)
+        c = c.get_next_sibling()
 
 
 def tool_summary(inp):
     for k in ("command", "file_path", "pattern", "path", "url", "query", "description", "prompt"):
         if isinstance(inp, dict) and inp.get(k):
-            return " ".join(str(inp[k]).split())[:160]
+            return CTRL_RE.sub("", " ".join(str(inp[k]).split()))[:160]
     return ""
 
 
@@ -175,7 +245,7 @@ class Tab:
         self.pid, self.title, self.busy, self.attn, self.last_sound = None, "", False, False, 0.0
         self.branch, self.dirty, self.git_running = "", False, False
         self.parent, self.agents, self.agent, self.done, self.menu = parent, [], agent, False, None
-        self.done_at = 0.0
+        self.done_at, self.dead = 0.0, False
 
         t = self.term = Vte.Terminal(hexpand=True, vexpand=True, scrollback_lines=20000,
                                      allow_hyperlink=True, audible_bell=False)
@@ -184,7 +254,7 @@ class Tab:
         t.match_set_cursor_name(t.match_add_regex(Vte.Regex.new_for_match(URL_RE, -1, PCRE2_MULTILINE), 0), "pointer")
         t.set_context_menu_model(win.app.term_menu)
         t.connect("window-title-changed", self.on_title)
-        t.connect("child-exited", lambda *_: win.remove_tab(self))
+        t.connect("child-exited", self.on_exit)
 
         keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         keys.connect("key-pressed", self.on_key)
@@ -272,7 +342,8 @@ class Tab:
         src.connect("prepare", lambda *_: Gdk.ContentProvider.new_for_value(GObject.Value(GObject.TYPE_STRING, self.id)))
         self.row.add_controller(src)
         dst = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
-        dst.connect("drop", lambda _, v, *a: win.move_tab(v, self) or True)
+        # Only rows from this app; plain text dragged in from a browser must not move tabs.
+        dst.connect("drop", lambda d, v, *a: bool(d.get_current_drop().get_drag()) and (win.move_tab(v, self) or True))
         self.row.add_controller(dst)
 
         self.refresh()
@@ -280,8 +351,9 @@ class Tab:
         self.refresh_git()
 
     def spawn(self):
-        if self.kind == "claude" and CLAUDE:
-            argv = [CLAUDE, "--settings", HOOKS] + (["--resume", self.session] if self.session else self.args)
+        claude = shutil.which("claude")  # looked up each time, so installing it works without a restart
+        if self.kind == "claude" and claude:
+            argv = [claude, "--settings", HOOKS] + (["--resume", self.session] if self.session else self.args)
         else:
             if self.kind == "claude":
                 self.term.feed(b"\x1b[1mclaude was not found.\x1b[0m Install it, then open a new tab:\r\n"
@@ -290,14 +362,35 @@ class Tab:
         env = [f"{k}={v}" for k, v in os.environ.items()] + [
             f"CLAUDE_VIEW_TAB={self.id}", "TERM=xterm-256color", "COLORTERM=truecolor"]
         cwd = self.cwd if os.path.isdir(self.cwd) else GLib.get_home_dir()
+        self.started = time.monotonic()
         self.term.spawn_async(Vte.PtyFlags.DEFAULT, cwd, argv, env, GLib.SpawnFlags.DEFAULT,
                               None, None, -1, None, self.on_spawned, None)
 
     def on_spawned(self, term, pid, error, *_):
         if error:
+            self.dead = True  # Enter tries again
             term.feed(f"\r\nCould not start: {error.message}\r\n".encode())
         else:
             self.pid = pid
+
+    def on_exit(self, term, status):
+        self.pid = None  # reaped; never signal this pid again
+        if self.done:
+            return  # the tab was closed already
+        if status == 0 or self.kind != "claude":
+            self.win.remove_tab(self)
+            return
+        # claude failed: keep the tab, its name and its error on screen instead of silently dropping it.
+        self.dead = True
+        self.set_busy(False)
+        if self.session and time.monotonic() - self.started < 10 \
+                and "No conversation found" in term.get_text_format(Vte.Format.TEXT):
+            self.session = None  # the transcript is gone (or the folder moved): start a new conversation here
+            msg = "This conversation can't be resumed. Press Enter to start a new one in this folder."
+        else:
+            msg = f"claude exited with code {os.waitstatus_to_exitcode(status)}. Press Enter to start it again."
+        term.feed(f"\r\n\x1b[1;33m{msg}\x1b[0m\r\n".encode())
+        self.win.save()
 
     def kill(self):
         if self.pid:
@@ -325,7 +418,7 @@ class Tab:
         prefix = {"claude": "", "shell": "$ ", "agent": "↳ "}[self.kind]
         self.row_title.set_label(prefix + self.label)
         self.tile_title.set_label(prefix + self.label)
-        sub = self.dir.replace(GLib.get_home_dir(), "~", 1)
+        sub = tilde(self.dir)
         if self.agent:
             sub = f"{self.agent['type']}  ·  {'done' if self.done else 'working'}"
         elif self.branch:
@@ -394,30 +487,31 @@ class Tab:
 
     def render(self, d):
         c = (d.get("message") or {}).get("content")
+        s = lambda x: CTRL_RE.sub("", str(x or "")).strip()  # noqa: E731  tool output must not drive the terminal
         out = []
         if d.get("type") == "user" and isinstance(c, str):
             if self.prompted:
                 return  # later plain user messages are Claude's internal nudges to the agent
             self.prompted = True
-            out.append(f"\x1b[2m▶ {c.strip()[:600]}\x1b[0m")
+            out.append(f"\x1b[2m▶ {s(c)[:600]}\x1b[0m")
         elif d.get("type") in ("user", "assistant") and isinstance(c, list):
             for b in c:
                 k = b.get("type")
-                if k == "text" and b.get("text", "").strip():
-                    out.append(b["text"].strip())
+                if k == "text" and s(b.get("text")):
+                    out.append(s(b["text"]))
                 elif k == "tool_use" and b.get("name") == "SubagentHandback":
                     # The agent's final report to Claude; show it as text, hide the tool's JSON reply.
                     self.hidden.add(b.get("id"))
-                    out.append(f"\x1b[1;35m● Report\x1b[0m\n{(b.get('input') or {}).get('message', '').strip()}")
+                    out.append(f"\x1b[1;35m● Report\x1b[0m\n{s((b.get('input') or {}).get('message'))}")
                 elif k == "tool_use":
-                    out.append(f"\x1b[1;36m● {b.get('name')}\x1b[0m {tool_summary(b.get('input'))}")
+                    out.append(f"\x1b[1;36m● {s(b.get('name'))}\x1b[0m {tool_summary(b.get('input'))}")
                 elif k == "tool_result" and b.get("tool_use_id") in self.hidden:
                     pass
                 elif k == "tool_result":
                     res = b.get("content")
                     if isinstance(res, list):
                         res = "\n".join(x.get("text", "") for x in res if isinstance(x, dict))
-                    lines = str(res or "").strip().splitlines()
+                    lines = s(res).splitlines()
                     body = "\n".join("  " + ln[:300] for ln in lines[:6])
                     more = f"\n  … {len(lines) - 6} more lines" if len(lines) > 6 else ""
                     out.append(f"\x1b[{'31' if b.get('is_error') else '2'}m{body}{more}\x1b[0m")
@@ -425,9 +519,23 @@ class Tab:
             self.term.feed(("\n\n".join(out) + "\n\n").replace("\n", "\r\n").encode())
 
     def finish(self):
-        self.tail(final=True)  # pick up the last lines, even without a trailing newline
-        self.done, self.busy, self.done_at = True, False, time.monotonic()
-        self.term.feed("\x1b[1;32m✓ Done\x1b[0m\r\n".encode())
+        self.busy, self.done_at = False, time.monotonic()
+        self.refresh()
+        GLib.timeout_add(1000, self.close_out)  # SubagentStop can arrive before the last lines are written
+
+    def close_out(self):
+        if not self.done and not self.busy:  # not closed or resumed meanwhile
+            self.tail(final=True)  # pick up the last lines, even without a trailing newline
+            self.done = True
+            self.term.feed("\x1b[1;32m✓ Done\x1b[0m\r\n".encode())
+            self.refresh()
+        return False
+
+    def resume(self):
+        """Claude continued this agent (SubagentStart again for the same id): reuse its pane."""
+        if self.done:
+            GLib.timeout_add(400, self.tail)
+        self.done, self.busy = False, True
         self.refresh()
 
     def set_busy(self, busy):
@@ -461,7 +569,8 @@ class Tab:
         self.win.save()
 
     def rename(self):
-        entry = Gtk.Entry(text=self.label, activates_default=True)
+        # Prefilled with the custom name only, so Save on an untouched box keeps the automatic title.
+        entry = Gtk.Entry(text=self.name, placeholder_text=self.label, activates_default=True)
         d = Adw.AlertDialog(heading="Rename tab", body="Leave it empty to use the automatic name.", extra_child=entry)
         d.add_response("cancel", "Cancel")
         d.add_response("ok", "Save")
@@ -481,6 +590,10 @@ class Tab:
         self.term.set_colors(rgba(fg), rgba(bg), [rgba(c) for c in pal])
 
     def on_key(self, ctl, keyval, code, state):
+        if self.dead and keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self.dead = False
+            self.spawn()
+            return True
         # Shift+Enter = newline in the Claude prompt (Claude reads it as Meta+Enter).
         if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and state & Gdk.ModifierType.SHIFT_MASK \
                 and not state & Gdk.ModifierType.CONTROL_MASK:
@@ -499,6 +612,8 @@ class Tab:
     def on_drop(self, target, files, x, y):
         # Drop a file or image on the terminal -> paste its path (Claude can read images).
         paths = [f.get_path() for f in files.get_files() if f.get_path()]
+        if not paths or self.kind == "agent":
+            return False
         self.term.paste_text(" ".join(shlex.quote(p) for p in paths) + " ")
         return True
 
@@ -507,9 +622,14 @@ class Window(Adw.ApplicationWindow):
     def __init__(self, app, state):
         super().__init__(application=app, default_width=1280, default_height=800, title="Claude View")
         self.app, self.tabs, self.current, self.quitting, self.badge, self.shown = app, [], None, False, 0, 0
-        self.zoom, self.grid_mode = state.get("zoom", 1.0), state.get("grid", False)
-        self.font_str, self.theme = state.get("font"), state.get("theme", "system")
-        self.agents_split = state.get("agents_split", True)
+        zoom, tabs = state.get("zoom"), state.get("tabs")
+        self.zoom = zoom if isinstance(zoom, (int, float)) and 0.5 <= zoom <= 3 else 1.0
+        self.grid_mode, self.font_str = state.get("grid") is True, state.get("font")
+        self.theme = state.get("theme") if state.get("theme") in [t[0] for t in THEMES] else "system"
+        self.agents_split = state.get("agents_split", True) is not False
+        # Last session's tabs, offered on the start page; kept in state.json until you open something.
+        self.offer = [t for t in tabs if isinstance(t, dict) and t.get("kind", "claude") in ("claude", "shell")
+                      and isinstance(t.get("cwd"), str)] if isinstance(tabs, list) else []
         self.font = Pango.FontDescription.from_string(self.font_str) if self.font_str else pick_font(self)
         self.set_theme(self.theme)
 
@@ -529,7 +649,7 @@ class Window(Adw.ApplicationWindow):
         side = Adw.ToolbarView(content=Gtk.ScrolledWindow(child=self.listbox, hscrollbar_policy=Gtk.PolicyType.NEVER))
         side.add_top_bar(side_head)
 
-        self.wtitle = Adw.WindowTitle()
+        self.wtitle = Adw.WindowTitle(title="Claude View")
         sidebar_btn = Gtk.ToggleButton(icon_name="sidebar-show-symbolic", tooltip_text="Sidebar (F9)")
         self.grid_btn = Gtk.ToggleButton(icon_name="view-grid-symbolic", active=self.grid_mode,
                                          tooltip_text="All tabs on one screen (Ctrl+Shift+G)")
@@ -561,23 +681,67 @@ class Window(Adw.ApplicationWindow):
         self.search_bar.connect("notify::search-mode-enabled", self.on_search_mode)
 
         self.grid = Gtk.Grid(row_homogeneous=True, column_homogeneous=True, css_classes=["tiles"])
-        content = Adw.ToolbarView(content=self.grid)
+        self.stack = Gtk.Stack()  # the start page until the first tab opens
+        self.stack.add_named(self.start_page(), "start")
+        self.stack.add_named(self.grid, "tabs")
+        content = Adw.ToolbarView(content=self.stack)
         content.add_top_bar(head)
         content.add_top_bar(self.search_bar)
 
-        self.split = Adw.OverlaySplitView(sidebar=side, content=content, max_sidebar_width=300)
+        self.split = Adw.OverlaySplitView(sidebar=side, content=content, max_sidebar_width=300, show_sidebar=False)
         self.split.bind_property("show-sidebar", sidebar_btn, "active",
                                  GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
         self.toasts = Adw.ToastOverlay(child=self.split)
         self.set_content(self.toasts)
         self.connect("close-request", self.on_close_request)
-        self.connect("notify::is-active", lambda *_: self.is_active() and self.current and self.current.set_attn(False))
+        self.connect("notify::is-active",
+                     lambda *_: self.is_active() and self.current and (self.current.parent or self.current).set_attn(False))
         Adw.StyleManager.get_default().connect("notify::dark", lambda *_: [t.recolor() for t in self.flat()])
         GLib.timeout_add_seconds(5, self.poll_git)
+
+    # --- start page ---
+    def start_page(self):
+        """Shown at launch: open a folder, bring back last time's tabs, or resume a recent conversation."""
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
+        buttons = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER)
+        buttons.append(Gtk.Button(label="Open Folder…", action_name="app.new-claude-in",
+                                  css_classes=["pill", "suggested-action"]))
+        if self.offer:
+            n = len(self.offer)
+            restore = Gtk.Button(label=f"Restore {n} Tab{'s' * (n > 1)}", css_classes=["pill"],
+                                 tooltip_text="\n".join(t.get("name") or tilde(t.get("cwd") or "~") for t in self.offer))
+            restore.connect("clicked", lambda *_: self.restore())
+            buttons.append(restore)
+        box.append(buttons)
+        recent = recent_sessions()
+        if recent:
+            group = Adw.PreferencesGroup(title="Resume a conversation")
+            for s in recent:
+                row = Adw.ActionRow(title=s["title"], subtitle=f"{tilde(s['cwd'])}  ·  {ago(s['mtime'])}",
+                                    use_markup=False, activatable=True, title_lines=1, subtitle_lines=1)
+                row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+                row.connect("activated", lambda _, s=s: self.add_tab(s["cwd"], session=s["id"]))
+                group.add(row)
+            box.append(group)
+        return Adw.StatusPage(icon_name=APP_ID, title="Claude View",
+                              description="Open a folder to start Claude in, or pick up where you left off.",
+                              child=Adw.Clamp(maximum_size=560, child=box))
+
+    def restore(self):
+        tabs, self.offer = self.offer, []
+        for t in tabs:
+            self.add_tab(t.get("cwd"), t.get("kind", "claude"), select=False,
+                         session=str(t["session"]) if t.get("session") else None, name=str(t.get("name") or ""),
+                         color=t.get("color") if t.get("color") in dict(COLORS) else "none",
+                         pinned=t.get("pinned") is True, in_grid=t.get("grid") is not False)
 
     # --- tabs ---
     def add_tab(self, cwd=None, kind="claude", select=True, **opts):
         cwd = cwd or (self.current.dir if self.current else GLib.get_home_dir())
+        if self.stack.get_visible_child_name() == "start":
+            self.offer = []  # you chose something else; the saved tabs make way for these
+            self.stack.set_visible_child_name("tabs")
+            self.split.set_show_sidebar(True)
         tab = Tab(self, cwd, kind, **opts)
         self.tabs.append(tab)
         self.listbox.append(tab.row)
@@ -605,8 +769,9 @@ class Window(Adw.ApplicationWindow):
 
     def select(self, tab):
         self.current = tab
-        tab.set_attn(False)
-        self.app.withdraw_notification(tab.id)
+        root = tab.parent or tab  # an agent pane shows next to its main tab
+        root.set_attn(False)
+        self.app.withdraw_notification(root.id)
         if self.listbox.get_selected_row() is not tab.row:
             self.listbox.select_row(tab.row)
         self.relayout()
@@ -638,6 +803,10 @@ class Window(Adw.ApplicationWindow):
             tab.menu.unparent()
         self.listbox.remove(tab.row)
         self.grid.remove(tab.box)
+        # The callbacks point back at the Tab, a cycle through C that Python never collects: drop them.
+        tab.row.insert_action_group("tab", None)
+        for w in (tab.box, tab.row):
+            unhook(w)
 
     def remove_tab(self, tab):
         if self.quitting:
@@ -689,6 +858,8 @@ class Window(Adw.ApplicationWindow):
 
     def relayout(self):
         flat, cur = self.flat(), self.current
+        if not cur:
+            return  # start page
         root = cur.parent or cur
         if self.grid_mode:
             shown = [t for t in flat if t.in_grid or t is cur]
@@ -786,7 +957,7 @@ class Window(Adw.ApplicationWindow):
     def set_theme(self, key):
         self.theme = key
         Adw.StyleManager.get_default().set_color_scheme(next(s for k, _, s in THEMES if k == key))
-        if self.tabs:
+        if self.get_realized():  # not while the window is being built
             self.save()
 
     # --- hooks and notifications ---
@@ -817,26 +988,38 @@ class Window(Adw.ApplicationWindow):
             tab.set_busy(True)
             self.save()
         elif ev == "SubagentStart" and m.get("agent") and m.get("transcript"):
-            path = os.path.join(m["transcript"].removesuffix(".jsonl"), "subagents", f"agent-{m['agent']}.jsonl")
-            self.add_agent(tab, {"id": m["agent"], "type": m.get("agent_type") or "agent", "path": path})
+            ag = next((a for a in tab.agents if a.agent["id"] == m["agent"]), None)
+            if ag:
+                ag.resume()  # the same agent continued (SendMessage): one pane, not a second one
+            else:
+                path = os.path.join(m["transcript"].removesuffix(".jsonl"), "subagents", f"agent-{m['agent']}.jsonl")
+                self.add_agent(tab, {"id": m["agent"], "type": m.get("agent_type") or "agent", "path": path})
         elif ev == "SubagentStop":
             ag = next((a for a in tab.agents if a.agent["id"] == m.get("agent")), None)
             if ag:
                 ag.agent["path"] = m.get("agent_transcript") or ag.agent["path"]
                 ag.finish()
-        elif ev == "Stop":
+        elif ev in ("Stop", "StopFailure"):
             tab.refresh_git()
-            if m.get("bg"):
+            if ev == "Stop" and m.get("bg"):
                 return  # agents still run in the background; Claude continues when they finish
+            for a in tab.agents if ev == "Stop" else ():  # StopFailure doesn't say what still runs
+                if a.busy:
+                    a.finish()  # nothing runs any more, even if its SubagentStop got lost (Esc)
             tab.set_busy(False)
-            self.alert(tab, "Finished and waiting for you.")
+            self.alert(tab, "Finished and waiting for you." if ev == "Stop" else
+                       "Stopped: " + (m.get("text") or "an error"))
         elif ev == "PreToolUse":
             self.alert(tab, "Question: " + (m.get("text") or "Claude has a question."))
-        elif ev == "Notification" and m.get("kind") not in ("idle_prompt", "auth_success"):
+        elif ev == "Notification" and m.get("kind") == "idle_prompt":
+            if not any(a.busy for a in tab.agents):
+                tab.set_busy(False)  # waiting on you for a minute; also clears the spinner after Esc (no Stop then)
+        elif ev == "Notification" and m.get("kind") in NEEDS_YOU:
             self.alert(tab, m.get("text") or "Claude needs your attention.")
 
     def alert(self, tab, text):
-        if self.is_active() and tab is self.current:
+        cur = self.current
+        if self.is_active() and cur and tab in (cur, cur.parent):
             return
         tab.set_attn(True)
         if self.app.sound_on() and SOUND and banners_on() and time.monotonic() - tab.last_sound > 2:
@@ -875,7 +1058,8 @@ class Window(Adw.ApplicationWindow):
         data = {"zoom": self.zoom, "grid": self.grid_mode, "sound": self.app.sound_on(),
                 "font": self.font_str, "theme": self.theme, "agents_split": self.agents_split,
                 "tabs": [{"cwd": t.dir, "kind": t.kind, "session": t.session, "name": t.name,
-                          "color": t.color, "pinned": t.pinned, "grid": t.in_grid} for t in self.tabs]}
+                          "color": t.color, "pinned": t.pinned, "grid": t.in_grid} for t in self.tabs]
+                or self.offer}  # quitting from the start page keeps the tabs it offered
         os.makedirs(CONFIG, exist_ok=True)
         with open(STATE + ".tmp", "w") as f:
             json.dump(data, f, indent=1)
@@ -916,6 +1100,8 @@ class App(Adw.Application):
                 self.state = json.load(f)
         except (OSError, ValueError):
             self.state = {}
+        if not isinstance(self.state, dict):
+            self.state = {}
 
     def sound_on(self):
         return self.lookup_action("sound").get_state().get_boolean()
@@ -941,6 +1127,8 @@ class App(Adw.Application):
 
         w = lambda: self.win  # noqa: E731
         cur = lambda: self.win.current  # noqa: E731
+        # App shortcuts fire before the focused widget, so in the Find bar they have to act on the bar itself.
+        in_find = lambda: (f := w().get_focus()) is not None and f.is_ancestor(w().search)  # noqa: E731
         actions = {
             "new-claude": (lambda: w().add_tab(), ["<Ctrl><Shift>t"]),
             "new-claude-in": (self.pick_folder, ["<Ctrl><Shift>o"]),
@@ -948,13 +1136,15 @@ class App(Adw.Application):
             "resume": (lambda: w().add_tab(args=["--resume"]), ["<Ctrl><Shift>r"]),
             "new-shell": (lambda: w().add_tab(kind="shell"), ["<Ctrl><Shift>n"]),
             "close-tab": (lambda: cur() and w().close_tab(cur()), ["<Ctrl><Shift>w"]),
-            "grid": (lambda: w().set_grid(not w().grid_mode), ["<Ctrl><Shift>g"]),
+            "grid": (lambda: w().find(True) if in_find() else w().set_grid(not w().grid_mode), ["<Ctrl><Shift>g"]),
             "sidebar": (lambda: w().split.set_show_sidebar(not w().split.get_show_sidebar()), ["F9"]),
             "next": (lambda: w().cycle(1), ["<Ctrl>Page_Down"]),
             "prev": (lambda: w().cycle(-1), ["<Ctrl>Page_Up"]),
             "search": (lambda: (w().search_bar.set_search_mode(True), w().search.grab_focus()), ["<Ctrl><Shift>f"]),
-            "copy": (lambda: cur() and cur().term.copy_clipboard_format(Vte.Format.TEXT), ["<Ctrl><Shift>c"]),
-            "paste": (lambda: cur() and cur().term.paste_clipboard(), ["<Ctrl><Shift>v"]),
+            "copy": (lambda: w().get_focus().activate_action("clipboard.copy", None) if in_find()
+                     else cur() and cur().term.copy_clipboard_format(Vte.Format.TEXT), ["<Ctrl><Shift>c"]),
+            "paste": (lambda: w().get_focus().activate_action("clipboard.paste", None) if in_find()
+                      else cur() and cur().term.paste_clipboard(), ["<Ctrl><Shift>v"]),
             "zoom-in": (lambda: self.zoom(1.1), ["<Ctrl>plus", "<Ctrl>equal"]),
             "zoom-out": (lambda: self.zoom(1 / 1.1), ["<Ctrl>minus"]),
             "zoom-reset": (lambda: self.zoom(0), ["<Ctrl>0"]),
@@ -989,27 +1179,24 @@ class App(Adw.Application):
     def ensure_window(self):
         if self.win:
             return False
-        self.win = Window(self, self.state)
-        for t in self.state.get("tabs", []):
-            self.win.add_tab(t.get("cwd"), t.get("kind", "claude"), select=False, session=t.get("session"),
-                             name=t.get("name", ""), color=t.get("color", "none"), pinned=t.get("pinned", False),
-                             in_grid=t.get("grid", True))
-        if self.win.tabs:
-            self.win.select(self.win.tabs[0])
+        self.win = Window(self, self.state)  # opens on the start page; nothing runs until you choose
         self.win.present()
         return True
 
     def do_activate(self):
-        if self.ensure_window() and not self.win.tabs:
-            self.win.add_tab(GLib.get_home_dir())
+        self.ensure_window()
         self.win.present()
 
     def do_open(self, files, n, hint):
-        # `claude-view dir1 dir2` opens a Claude tab in each folder.
+        # `claude-view dir1 dir2` opens a Claude tab in each folder, next to last time's tabs.
         self.ensure_window()
+        self.win.restore()  # no-op once tabs are open
         for f in files:
             p = f.get_path()
-            self.win.add_tab(p if os.path.isdir(p) else os.path.dirname(p))
+            if p and os.path.exists(p):
+                self.win.add_tab(p if os.path.isdir(p) else os.path.dirname(p))
+            else:
+                self.win.toast(f"Not found: {f.get_parse_name()}")
         self.win.present()
 
     def pick_folder(self):

@@ -22,7 +22,7 @@ Claude View keeps every session in a sidebar, shows which one is working and whi
 **Sessions**
 - Every tab runs the real `claude` CLI, signed in with your own Claude account. Nothing is proxied or re-implemented.
 - The sidebar shows each conversation's topic, folder and git branch (`main*` means uncommitted changes).
-- Tabs and their conversations come back after a restart (`claude --resume`).
+- The start screen lets you choose before anything runs: open a folder, restore last time's tabs (`claude --resume`), or resume one of your recent conversations from any folder.
 - Start a session in a fresh **git worktree** (`claude -w`), so parallel sessions never touch the same files.
 - Resume any past conversation from Claude's own picker.
 - Plain shell tabs for git, builds and dev servers.
@@ -65,15 +65,17 @@ sudo apt install ./claude-view_*_all.deb
 
 ```sh
 sudo dnf install python3-gobject gtk4 libadwaita vte291-gtk4
-git clone https://github.com/FMikan/Claude-view && cd Claude-view && ./claude-view
+git clone https://github.com/FMikan/Claude-view && cd Claude-view && ./install-desktop.sh
 ```
 
 ### Arch
 
 ```sh
 sudo pacman -S python-gobject gtk4 libadwaita vte4
-git clone https://github.com/FMikan/Claude-view && cd Claude-view && ./claude-view
+git clone https://github.com/FMikan/Claude-view && cd Claude-view && ./install-desktop.sh
 ```
+
+On Fedora and Arch, `install-desktop.sh` adds Claude View to the app menu (in `~/.local/share`). GNOME only shows notifications from apps that have a menu entry, so run it once even if you start Claude View from the terminal.
 
 ### Claude Code
 
@@ -108,7 +110,8 @@ The first time you open a tab, run `/login` in it and sign in with your Claude a
 - Right-click a tab to rename, pin or color it, and drag it to reorder.
 - `+` asks which folder to open Claude in. The arrow next to it opens a session in the same folder, in a new git worktree, from a past conversation, or as a plain shell.
 - `Ctrl+V` goes straight to Claude, so pasting images from the clipboard still works.
-- `claude-view ~/project-a ~/project-b` opens a Claude tab in each folder.
+- `claude-view ~/project-a ~/project-b` skips the start screen and opens a Claude tab in each folder, next to last time's tabs.
+- If `claude` fails (for example, a conversation that can no longer be resumed), the tab stays open with the error. Press Enter to start it again.
 
 ## How it works
 
@@ -120,7 +123,7 @@ claude (in a tab) ──hook──▶ claude-view --hook ──D-Bus──▶ Cl
 
 - Each Claude tab is started as `claude --settings '<hooks>'`.
 - The hooks call `claude-view --hook`, which forwards the event over D-Bus to the running app:
-  - `UserPromptSubmit`, `Stop`, `Notification` and `PreToolUse` for `AskUserQuestion` drive the tab status and notifications.
+  - `UserPromptSubmit`, `Stop`, `StopFailure`, `Notification` and `PreToolUse` for `AskUserQuestion` drive the tab status and notifications.
   - `SessionStart` tracks the session folder.
   - `SubagentStart` and `SubagentStop` open and close agent panes.
 - Agent panes follow the transcript that Claude Code writes for every subagent (`~/.claude/projects/…/subagents/agent-<id>.jsonl`).
