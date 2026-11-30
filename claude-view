@@ -1,0 +1,634 @@
+#!/usr/bin/env python3
+"""Claude View: Claude Code u terminalu s vertikalnim tabovima, grid prikazom i obavijestima."""
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+APP_ID = "io.github.fmikan.ClaudeView"
+VERSION = "0.1.0"
+CONFIG = os.path.join(GLib.get_user_config_dir(), "claude-view")
+STATE = os.path.join(CONFIG, "state.json")
+
+
+def hook():
+    """Pokreće ga Claude Code hook: proslijedi događaj otvorenoj aplikaciji preko D-Busa."""
+    try:
+        d = json.load(sys.stdin)
+        q = (d.get("tool_input") or {}).get("questions") or [{}]
+        msg = {
+            "tab": os.environ.get("CLAUDE_VIEW_TAB", ""),
+            "event": d.get("hook_event_name", ""),
+            "kind": d.get("notification_type", ""),
+            "text": q[0].get("question") or d.get("message", ""),
+            "session": d.get("session_id", ""),
+        }
+        app = Gio.Application(application_id=APP_ID)
+        app.register(None)
+        if app.get_is_remote():
+            app.activate_action("hook", GLib.Variant("s", json.dumps(msg)))
+            app.get_dbus_connection().flush_sync(None)
+    except Exception:
+        pass  # hook nikad ne smije srušiti Claude, čak i ako app nije upaljen
+
+
+if len(sys.argv) > 1 and sys.argv[1] == "--hook":
+    hook()
+    sys.exit(0)
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Vte", "3.91")
+from gi.repository import Adw, Gdk, GObject, Gtk, Pango, Vte  # noqa: E402
+
+# Ako je app pokrenut iz Claude sesije, ne prenosi njene interne varijable (claude bi odbio start).
+for _k in [k for k in os.environ if re.match(r"CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_CODE_(ENTRYPOINT|EXECPATH|MESSAGING_|SESSION_|CHILD_)", k)]:
+    del os.environ[_k]
+
+# Aplikacija pokrenuta iz menija često nema ~/.local/bin u PATH-u, a tamo je claude.
+_path = os.environ.get("PATH", "/usr/bin:/bin").split(":")
+for _p in ("~/.local/bin", "~/.claude/local", "~/.npm-global/bin", "~/bin"):
+    _p = os.path.expanduser(_p)
+    if _p not in _path:
+        _path.append(_p)
+os.environ["PATH"] = ":".join(_path)
+CLAUDE = shutil.which("claude")
+SOUND = shutil.which("canberra-gtk-play")
+
+_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(os.path.realpath(__file__))} --hook"
+_h = {"hooks": [{"type": "command", "command": _cmd, "timeout": 10}]}
+HOOKS = json.dumps({"hooks": {
+    "UserPromptSubmit": [_h],
+    "Stop": [_h],
+    "Notification": [_h],
+    "PreToolUse": [{"matcher": "AskUserQuestion", **_h}],
+}})
+
+URL_RE = r"(https?|file)://[^\s<>\"'`)\]]+[^\s<>\"'`)\].,:;!?]"
+PCRE2_MULTILINE = 0x00000400
+
+PALETTES = {  # fg, bg, 16 ANSI boja
+    "dark": ("#ECEAE3", "#191918", [
+        "#2A2A28", "#E5675C", "#8FBF6A", "#E3B65A", "#6FA8DC", "#C792C9", "#5FBFB5", "#CFCCC4",
+        "#5C5A55", "#F28B82", "#A8D58A", "#F0CE7A", "#93C2EC", "#DDAEDD", "#85D6CC", "#FFFFFF"]),
+    "light": ("#222220", "#FBFAF7", [
+        "#222220", "#B3372E", "#4E7A2A", "#8A6410", "#2D5F9A", "#8A3F8C", "#1F7A72", "#B8B5AC",
+        "#6B6963", "#D0493F", "#5E9334", "#A87A12", "#3A74B8", "#A24FA5", "#26928A", "#ECEAE3"]),
+}
+
+CSS = """
+vte-terminal { padding: 6px 10px; }
+.tiles.grid .tile { border: 1px solid alpha(@window_fg_color, .14); border-radius: 10px; }
+.tiles.grid .tile.current { border-color: @accent_bg_color; }
+.tiles.grid .tile.attn { border-color: @warning_color; }
+.tile-title { padding: 4px 10px; font-size: .85em; color: alpha(@window_fg_color, .7); }
+.tile.current .tile-title { color: @window_fg_color; font-weight: bold; }
+.dot { min-width: 8px; min-height: 8px; border-radius: 4px; background: @warning_color; }
+.tab-row { padding: 6px 4px; }
+.tab-dir { font-size: .8em; color: alpha(@window_fg_color, .6); }
+"""
+
+
+def rgba(s):
+    c = Gdk.RGBA()
+    c.parse(s)
+    return c
+
+
+def pick_font(widget):
+    """Nerd Font ako postoji, inače sistemski monospace (ako je stvarno monospace), inače Monospace 11."""
+    fams = {f.get_name(): f for f in widget.get_pango_context().list_families()}
+    nerd = sorted(n for n, f in fams.items() if "Nerd Font" in n and f.is_monospace())
+    if nerd:
+        return Pango.FontDescription.from_string(f"{nerd[0]} 11")
+    try:
+        fd = Pango.FontDescription.from_string(
+            Gio.Settings.new("org.gnome.desktop.interface").get_string("monospace-font-name"))
+        if fd.get_family() in fams and fams[fd.get_family()].is_monospace():
+            return fd
+    except Exception:
+        pass
+    return Pango.FontDescription.from_string("Monospace 11")
+
+
+def banners_on():
+    """GNOME 'Ne ometaj' gasi bannere; tada ni zvuk ne puštamo."""
+    try:
+        return Gio.Settings.new("org.gnome.desktop.notifications").get_boolean("show-banners")
+    except Exception:
+        return True
+
+
+class Tab:
+    _ids = 0
+
+    def __init__(self, win, cwd, kind, session=None):
+        Tab._ids += 1
+        self.id = str(Tab._ids)
+        self.win, self.cwd, self.kind, self.session = win, cwd, kind, session
+        self.pid, self.title, self.busy, self.attn, self.last_sound = None, "", False, False, 0.0
+
+        t = self.term = Vte.Terminal(hexpand=True, vexpand=True, scrollback_lines=20000,
+                                     allow_hyperlink=True, audible_bell=False)
+        t.set_font(win.font)
+        t.set_font_scale(win.zoom)
+        t.match_set_cursor_name(t.match_add_regex(Vte.Regex.new_for_match(URL_RE, -1, PCRE2_MULTILINE), 0), "pointer")
+        t.set_context_menu_model(win.app.term_menu)
+        t.connect("window-title-changed", self.on_title)
+        t.connect("child-exited", lambda *_: win.remove_tab(self))
+
+        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.on_key)
+        t.add_controller(keys)
+        click = Gtk.GestureClick(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        click.connect("pressed", self.on_click)
+        t.add_controller(click)
+        focus = Gtk.EventControllerFocus()
+        focus.connect("enter", lambda *_: win.current is not self and win.select(self))
+        t.add_controller(focus)
+        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        drop.connect("drop", self.on_drop)
+        t.add_controller(drop)
+
+        # Pločica: naslov (vidljiv samo u gridu) + terminal + scrollbar.
+        self.tile_title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, css_classes=["tile-title"])
+        inner = Gtk.Box()
+        inner.append(t)
+        inner.append(Gtk.Scrollbar(orientation=Gtk.Orientation.VERTICAL, adjustment=t.get_vadjustment()))
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["tile"], overflow=Gtk.Overflow.HIDDEN)
+        self.box.append(self.tile_title)
+        self.box.append(inner)
+
+        # Red u bočnoj traci: status (spinner / točka) + naslov + mapa + zatvori.
+        self.status = Gtk.Stack(hhomogeneous=True, vhomogeneous=True, valign=Gtk.Align.CENTER)
+        self.status.add_named(Gtk.Box(width_request=16), "idle")
+        self.status.add_named(Gtk.Spinner(spinning=True), "busy")
+        self.status.add_named(Gtk.Box(css_classes=["dot"], halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER), "attn")
+        self.row_title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        self.row_dir = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.START, css_classes=["tab-dir"])
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+        texts.append(self.row_title)
+        texts.append(self.row_dir)
+        close = Gtk.Button(icon_name="window-close-symbolic", valign=Gtk.Align.CENTER,
+                           css_classes=["flat", "circular"], tooltip_text="Zatvori tab")
+        close.connect("clicked", lambda *_: win.close_tab(self))
+        rbox = Gtk.Box(spacing=8, css_classes=["tab-row"])
+        for w in (self.status, texts, close):
+            rbox.append(w)
+        self.row = Gtk.ListBoxRow(child=rbox)
+        self.row.tab = self
+
+        self.recolor()
+        self.refresh()
+        self.spawn()
+
+    def spawn(self):
+        if self.kind == "claude" and CLAUDE:
+            argv = [CLAUDE, "--settings", HOOKS] + (["--resume", self.session] if self.session else [])
+        else:
+            if self.kind == "claude":
+                self.term.feed(b"\x1b[1mclaude nije pronaden.\x1b[0m Instaliraj ga pa otvori novi tab:\r\n"
+                               b"  curl -fsSL https://claude.ai/install.sh | bash\r\n\r\n")
+            argv = [os.environ.get("SHELL") or "/bin/bash"]
+        env = [f"{k}={v}" for k, v in os.environ.items()] + [
+            f"CLAUDE_VIEW_TAB={self.id}", "TERM=xterm-256color", "COLORTERM=truecolor"]
+        cwd = self.cwd if os.path.isdir(self.cwd) else GLib.get_home_dir()
+        self.term.spawn_async(Vte.PtyFlags.DEFAULT, cwd, argv, env, GLib.SpawnFlags.DEFAULT,
+                              None, None, -1, None, self.on_spawned, None)
+
+    def on_spawned(self, term, pid, error, *_):
+        if error:
+            term.feed(f"\r\nNe mogu pokrenuti: {error.message}\r\n".encode())
+        else:
+            self.pid = pid
+
+    def kill(self):
+        if self.pid:
+            try:
+                os.kill(self.pid, signal.SIGHUP)
+            except ProcessLookupError:
+                pass
+
+    @property
+    def dir(self):
+        uri = self.term.get_current_directory_uri()  # shell tabovi javljaju cd preko OSC 7
+        return GLib.filename_from_uri(uri)[0] if uri else self.cwd
+
+    @property
+    def label(self):
+        return self.title or os.path.basename(self.dir.rstrip("/")) or "/"
+
+    def on_title(self, term):
+        # Claude stavlja ✳ / spinner ispred teme razgovora; makni simbole.
+        self.title = re.sub(r"^[^\w(\[]+", "", term.get_window_title() or "").strip()
+        self.refresh()
+        self.win.update_title()
+
+    def refresh(self):
+        icon = "" if self.kind == "claude" else "$ "
+        self.row_title.set_label(icon + self.label)
+        self.tile_title.set_label(icon + self.label)
+        self.row_dir.set_label(self.dir.replace(GLib.get_home_dir(), "~", 1))
+        self.status.set_visible_child_name("attn" if self.attn else "busy" if self.busy else "idle")
+        (self.box.add_css_class if self.attn else self.box.remove_css_class)("attn")
+
+    def set_busy(self, busy):
+        self.busy = busy
+        self.refresh()
+
+    def set_attn(self, attn):
+        self.attn = attn
+        self.refresh()
+
+    def recolor(self):
+        fg, bg, pal = PALETTES["dark" if Adw.StyleManager.get_default().get_dark() else "light"]
+        self.term.set_colors(rgba(fg), rgba(bg), [rgba(c) for c in pal])
+
+    def on_key(self, ctl, keyval, code, state):
+        # Shift+Enter = novi red u Claude promptu (Claude to čita kao Meta+Enter).
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and state & Gdk.ModifierType.SHIFT_MASK \
+                and not state & Gdk.ModifierType.CONTROL_MASK:
+            self.term.feed_child(b"\x1b\r")
+            return True
+        return False
+
+    def on_click(self, gesture, n, x, y):
+        if gesture.get_current_button() != 1 or not gesture.get_current_event_state() & Gdk.ModifierType.CONTROL_MASK:
+            return
+        uri = self.term.check_hyperlink_at(x, y) or self.term.check_match_at(x, y)[0]
+        if uri:
+            Gtk.UriLauncher.new(uri).launch(self.win, None, None)
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+
+    def on_drop(self, target, files, x, y):
+        # Povuci datoteku/sliku u terminal -> zalijepi putanju (Claude zna čitati slike).
+        paths = [f.get_path() for f in files.get_files() if f.get_path()]
+        self.term.paste_text(" ".join(shlex.quote(p) for p in paths) + " ")
+        return True
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app, state):
+        super().__init__(application=app, default_width=1280, default_height=800, title="Claude View")
+        self.app, self.tabs, self.current, self.quitting = app, [], None, False
+        self.zoom, self.grid_mode = state.get("zoom", 1.0), state.get("grid", False)
+        self.font = pick_font(self)
+
+        self.listbox = Gtk.ListBox(css_classes=["navigation-sidebar"])
+        self.listbox.connect("row-selected", lambda _, r: r and r.tab is not self.current and self.select(r.tab))
+        add_menu = Gio.Menu()
+        add_menu.append("Claude u mapi…", "app.new-claude-in")
+        add_menu.append("Običan terminal", "app.new-shell")
+        add = Adw.SplitButton(icon_name="list-add-symbolic", menu_model=add_menu,
+                              tooltip_text="Novi Claude tab (Ctrl+Shift+T)", action_name="app.new-claude")
+        side_head = Adw.HeaderBar(show_title=False)
+        side_head.pack_start(add)
+        side = Adw.ToolbarView(content=Gtk.ScrolledWindow(child=self.listbox, hscrollbar_policy=Gtk.PolicyType.NEVER))
+        side.add_top_bar(side_head)
+
+        self.wtitle = Adw.WindowTitle()
+        sidebar_btn = Gtk.ToggleButton(icon_name="sidebar-show-symbolic", tooltip_text="Bočna traka (F9)")
+        self.grid_btn = Gtk.ToggleButton(icon_name="view-grid-symbolic", active=self.grid_mode,
+                                         tooltip_text="Svi tabovi na jednom ekranu (Ctrl+Shift+G)")
+        self.grid_btn.connect("toggled", lambda b: self.set_grid(b.get_active()))
+        main_menu = Gio.Menu()
+        main_menu.append("Zvuk obavijesti", "app.sound")
+        main_menu.append("Prečaci tipkovnice", "app.shortcuts")
+        main_menu.append("O aplikaciji", "app.about")
+        head = Adw.HeaderBar(title_widget=self.wtitle)
+        head.pack_start(sidebar_btn)
+        head.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=main_menu))
+        head.pack_end(self.grid_btn)
+        self.grid = Gtk.Grid(row_homogeneous=True, column_homogeneous=True, css_classes=["tiles"])
+        content = Adw.ToolbarView(content=self.grid)
+        content.add_top_bar(head)
+
+        self.split = Adw.OverlaySplitView(sidebar=side, content=content, max_sidebar_width=300)
+        self.split.bind_property("show-sidebar", sidebar_btn, "active",
+                                 GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
+        self.set_content(self.split)
+        self.connect("close-request", self.on_close_request)
+        self.connect("notify::is-active", lambda *_: self.is_active() and self.current and self.current.set_attn(False))
+        Adw.StyleManager.get_default().connect("notify::dark", lambda *_: [t.recolor() for t in self.tabs])
+
+    # --- tabovi ---
+    def add_tab(self, cwd=None, kind="claude", session=None, select=True):
+        cwd = cwd or (self.current.dir if self.current else GLib.get_home_dir())
+        tab = Tab(self, cwd, kind, session)
+        self.tabs.append(tab)
+        self.listbox.append(tab.row)
+        self.grid.attach(tab.box, 0, 0, 1, 1)
+        if select or not self.current:
+            self.select(tab)
+        else:
+            self.relayout()
+        self.save()
+        return tab
+
+    def select(self, tab):
+        self.current = tab
+        tab.set_attn(False)
+        self.app.withdraw_notification(tab.id)
+        if self.listbox.get_selected_row() is not tab.row:
+            self.listbox.select_row(tab.row)
+        self.relayout()
+        if not tab.term.has_focus():
+            tab.term.grab_focus()
+        if self.split.get_collapsed():
+            self.split.set_show_sidebar(False)
+
+    def close_tab(self, tab):
+        def go():
+            tab.kill()
+            self.remove_tab(tab)
+        if tab.busy:
+            self.confirm("Claude još radi u ovom tabu", "Zatvaranjem prekidaš što trenutno radi.", go)
+        else:
+            go()
+
+    def remove_tab(self, tab):
+        if tab not in self.tabs or self.quitting:
+            return
+        i = self.tabs.index(tab)
+        self.tabs.remove(tab)
+        self.listbox.remove(tab.row)
+        self.grid.remove(tab.box)
+        self.app.withdraw_notification(tab.id)
+        if not self.tabs:
+            self.save()
+            self.quitting = True
+            self.close()
+            return
+        if tab is self.current:
+            self.current = None
+            self.select(self.tabs[min(i, len(self.tabs) - 1)])
+        else:
+            self.relayout()
+        self.save()
+
+    def relayout(self):
+        shown = self.tabs if self.grid_mode else [self.current]
+        cols = max(1, math.ceil(math.sqrt(len(shown))))
+        lm = self.grid.get_layout_manager()
+        for t in self.tabs:
+            t.box.set_visible(t in shown)
+            (t.box.add_css_class if t is self.current else t.box.remove_css_class)("current")
+        for i, t in enumerate(shown):
+            lc = lm.get_layout_child(t.box)
+            lc.set_column(i % cols)
+            lc.set_row(i // cols)
+            lc.set_column_span(cols - i % cols if i == len(shown) - 1 else 1)  # zadnji popuni red
+        sp = 6 if self.grid_mode else 0
+        self.grid.set_row_spacing(sp)
+        self.grid.set_column_spacing(sp)
+        for m in ("top", "bottom", "start", "end"):
+            getattr(self.grid, f"set_margin_{m}")(sp)
+        (self.grid.add_css_class if self.grid_mode else self.grid.remove_css_class)("grid")
+        for t in self.tabs:
+            t.tile_title.set_visible(self.grid_mode)
+        self.update_title()
+
+    def update_title(self):
+        if self.grid_mode:
+            self.wtitle.set_title(f"Sve sesije ({len(self.tabs)})")
+            self.wtitle.set_subtitle(self.current.label if self.current else "")
+        elif self.current:
+            self.wtitle.set_title(self.current.label)
+            self.wtitle.set_subtitle(self.current.row_dir.get_label())
+
+    def set_grid(self, on):
+        self.grid_mode = on
+        if self.grid_btn.get_active() != on:
+            self.grid_btn.set_active(on)
+        if self.current:
+            self.relayout()
+            self.current.term.grab_focus()
+        self.save()
+
+    def cycle(self, step):
+        if self.tabs:
+            self.select(self.tabs[(self.tabs.index(self.current) + step) % len(self.tabs)])
+
+    # --- hookovi i obavijesti ---
+    def on_hook(self, m):
+        tab = next((t for t in self.tabs if t.id == m.get("tab")), None)
+        if not tab:
+            return
+        ev = m.get("event")
+        if ev == "UserPromptSubmit":
+            tab.session = m.get("session") or tab.session  # tek kad razgovor postoji vrijedi ga nastaviti
+            tab.set_busy(True)
+            self.save()
+            return
+        if ev == "Stop":
+            tab.set_busy(False)
+            self.alert(tab, "Gotov je i čeka tebe.")
+        elif ev == "PreToolUse":
+            self.alert(tab, "Pitanje: " + (m.get("text") or "Claude te nešto pita."))
+        elif ev == "Notification" and m.get("kind") not in ("idle_prompt", "auth_success"):
+            self.alert(tab, m.get("text") or "Claude treba tvoju pažnju.")
+
+    def alert(self, tab, text):
+        if self.is_active() and tab is self.current:
+            return
+        tab.set_attn(True)
+        if self.app.sound_on() and SOUND and banners_on() and time.monotonic() - tab.last_sound > 2:
+            tab.last_sound = time.monotonic()
+            subprocess.Popen([SOUND, "-i", "message-new-instant"], stderr=subprocess.DEVNULL)
+        if self.is_active() and self.grid_mode:
+            return  # pločica je vidljiva i već svijetli
+        n = Gio.Notification.new(f"Claude: {tab.label}")
+        n.set_body(text)
+        n.set_priority(Gio.NotificationPriority.HIGH)
+        n.set_default_action_and_target("app.focus-tab", GLib.Variant("s", tab.id))
+        self.app.send_notification(tab.id, n)  # isti id zamjenjuje staru obavijest tog taba
+
+    def focus_tab(self, tab_id):
+        tab = next((t for t in self.tabs if t.id == tab_id), None)
+        self.present()
+        if tab:
+            self.select(tab)
+
+    # --- stanje i zatvaranje ---
+    def save(self):
+        if self.quitting:
+            return
+        data = {"zoom": self.zoom, "grid": self.grid_mode, "sound": self.app.sound_on(),
+                "tabs": [{"cwd": t.dir, "kind": t.kind, "session": t.session} for t in self.tabs]}
+        os.makedirs(CONFIG, exist_ok=True)
+        with open(STATE + ".tmp", "w") as f:
+            json.dump(data, f, indent=1)
+        os.replace(STATE + ".tmp", STATE)
+
+    def on_close_request(self, _):
+        if self.quitting:
+            return False
+        busy = sum(t.busy for t in self.tabs)
+
+        def go():
+            self.save()
+            self.quitting = True
+            for t in self.tabs:
+                t.kill()
+        if not busy:
+            go()
+            return False
+        self.confirm(f"Claude još radi ({busy})", "Tabovi se vraćaju kad ponovno otvoriš aplikaciju, "
+                     "ali ono što Claude trenutno radi bit će prekinuto.", lambda: (go(), self.destroy()))
+        return True
+
+    def confirm(self, heading, body, on_yes):
+        d = Adw.AlertDialog(heading=heading, body=body)
+        d.add_response("cancel", "Odustani")
+        d.add_response("yes", "Zatvori")
+        d.set_response_appearance("yes", Adw.ResponseAppearance.DESTRUCTIVE)
+        d.connect("response", lambda _, r: r == "yes" and on_yes())
+        d.present(self)
+
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_OPEN)
+        self.win = None
+        try:
+            with open(STATE) as f:
+                self.state = json.load(f)
+        except (OSError, ValueError):
+            self.state = {}
+
+    def sound_on(self):
+        return self.lookup_action("sound").get_state().get_boolean()
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        css = Gtk.CssProvider()
+        css.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.term_menu = Gio.Menu()
+        self.term_menu.append("Kopiraj", "app.copy")
+        self.term_menu.append("Zalijepi", "app.paste")
+
+        w = lambda: self.win  # noqa: E731
+        cur = lambda: self.win.current  # noqa: E731
+        actions = {
+            "new-claude": (lambda: w().add_tab(), ["<Ctrl><Shift>t"]),
+            "new-claude-in": (self.pick_folder, ["<Ctrl><Shift>o"]),
+            "new-shell": (lambda: w().add_tab(kind="shell"), ["<Ctrl><Shift>n"]),
+            "close-tab": (lambda: cur() and w().close_tab(cur()), ["<Ctrl><Shift>w"]),
+            "grid": (lambda: w().set_grid(not w().grid_mode), ["<Ctrl><Shift>g"]),
+            "sidebar": (lambda: w().split.set_show_sidebar(not w().split.get_show_sidebar()), ["F9"]),
+            "next": (lambda: w().cycle(1), ["<Ctrl>Page_Down"]),
+            "prev": (lambda: w().cycle(-1), ["<Ctrl>Page_Up"]),
+            "copy": (lambda: cur() and cur().term.copy_clipboard_format(Vte.Format.TEXT), ["<Ctrl><Shift>c"]),
+            "paste": (lambda: cur() and cur().term.paste_clipboard(), ["<Ctrl><Shift>v"]),
+            "zoom-in": (lambda: self.zoom(1.1), ["<Ctrl>plus", "<Ctrl>equal"]),
+            "zoom-out": (lambda: self.zoom(1 / 1.1), ["<Ctrl>minus"]),
+            "zoom-reset": (lambda: self.zoom(0), ["<Ctrl>0"]),
+            "shortcuts": (self.show_shortcuts, ["<Ctrl>question"]),
+            "about": (self.show_about, []),
+            "quit": (lambda: w().close(), ["<Ctrl><Shift>q"]),
+        }
+        for name, (fn, accels) in actions.items():
+            a = Gio.SimpleAction.new(name, None)
+            a.connect("activate", lambda *_, fn=fn: fn())
+            self.add_action(a)
+            self.set_accels_for_action(f"app.{name}", accels)
+
+        goto = Gio.SimpleAction.new("goto", GLib.VariantType("i"))
+        goto.connect("activate", lambda _, p: p.get_int32() <= len(w().tabs) and w().select(w().tabs[p.get_int32() - 1]))
+        self.add_action(goto)
+        for i in range(1, 10):
+            self.set_accels_for_action(f"app.goto({i})", [f"<Alt>{i}"])
+
+        sound = Gio.SimpleAction.new_stateful("sound", None, GLib.Variant("b", self.state.get("sound", True)))
+        sound.connect("change-state", lambda a, v: (a.set_state(v), w().save()))
+        self.add_action(sound)
+
+        hook = Gio.SimpleAction.new("hook", GLib.VariantType("s"))
+        hook.connect("activate", lambda _, p: self.win and self.win.on_hook(json.loads(p.get_string())))
+        self.add_action(hook)
+        focus = Gio.SimpleAction.new("focus-tab", GLib.VariantType("s"))
+        focus.connect("activate", lambda _, p: self.win and self.win.focus_tab(p.get_string()))
+        self.add_action(focus)
+
+    def ensure_window(self):
+        if self.win:
+            return False
+        self.win = Window(self, self.state)
+        for t in self.state.get("tabs", []):
+            self.win.add_tab(t.get("cwd"), t.get("kind", "claude"), t.get("session"), select=False)
+        if self.win.tabs:
+            self.win.select(self.win.tabs[0])
+        self.win.present()
+        return True
+
+    def do_activate(self):
+        if self.ensure_window() and not self.win.tabs:
+            self.win.add_tab(GLib.get_home_dir())
+        self.win.present()
+
+    def do_open(self, files, n, hint):
+        # `claude-view mapa1 mapa2` otvara Claude tab u svakoj mapi.
+        self.ensure_window()
+        for f in files:
+            p = f.get_path()
+            self.win.add_tab(p if os.path.isdir(p) else os.path.dirname(p))
+        self.win.present()
+
+    def pick_folder(self):
+        d = Gtk.FileDialog(title="Otvori Claude u mapi")
+        if self.win.current:
+            d.set_initial_folder(Gio.File.new_for_path(self.win.current.dir))
+
+        def done(dlg, res):
+            try:
+                f = dlg.select_folder_finish(res)
+            except GLib.Error:
+                return  # odustao
+            self.win.add_tab(f.get_path())
+        d.select_folder(self.win, None, done)
+
+    def zoom(self, factor):
+        self.win.zoom = 1.0 if factor == 0 else min(3.0, max(0.5, self.win.zoom * factor))
+        for t in self.win.tabs:
+            t.term.set_font_scale(self.win.zoom)
+        self.win.save()
+
+    def show_shortcuts(self):
+        rows = [("Novi Claude tab (ista mapa)", "<Ctrl><Shift>t"), ("Claude u odabranoj mapi", "<Ctrl><Shift>o"),
+                ("Običan terminal", "<Ctrl><Shift>n"), ("Zatvori tab", "<Ctrl><Shift>w"),
+                ("Grid / tabovi", "<Ctrl><Shift>g"), ("Bočna traka", "F9"),
+                ("Sljedeći / prethodni tab", "<Ctrl>Page_Down <Ctrl>Page_Up"), ("Skoči na tab 1–9", "<Alt>1...9"),
+                ("Kopiraj / zalijepi", "<Ctrl><Shift>c <Ctrl><Shift>v"), ("Novi red u Claude poruci", "<Shift>Return"),
+                ("Zoom", "<Ctrl>plus <Ctrl>minus <Ctrl>0")]
+        group = Gtk.ShortcutsGroup(title="Ctrl + klik otvara link")
+        for title, acc in rows:
+            group.add_shortcut(Gtk.ShortcutsShortcut(title=title, accelerator=acc))
+        section = Gtk.ShortcutsSection()
+        section.add_group(group)
+        win = Gtk.ShortcutsWindow(transient_for=self.win, modal=True)
+        win.add_section(section)
+        win.present()
+
+    def show_about(self):
+        Adw.AboutDialog(application_name="Claude View", application_icon=APP_ID, version=VERSION,
+                        comments="Claude Code u terminalu, s tabovima sa strane, grid prikazom i obavijestima.",
+                        website="https://github.com/FMikan/Claude-view").present(self.win)
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

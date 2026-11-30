@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=Claude View
+GenericName=Claude terminal
+Comment=Claude Code s tabovima sa strane, grid prikazom i obavijestima
+Exec=claude-view %F
+Icon=io.github.fmikan.ClaudeView
+Terminal=false
+Categories=Development;TerminalEmulator;GTK;
+Keywords=claude;ai;terminal;tabs;
+StartupNotify=true
+StartupWMClass=claude-view
+X-GNOME-UsesNotifications=true
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=Otvori
+Exec=claude-view
