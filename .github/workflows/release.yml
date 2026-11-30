@@ -1,4 +1,4 @@
-# Push taga v* (npr. git tag v0.1.0 && git push --tags) -> GitHub Release s .deb paketom.
+# Pushing a v* tag (e.g. git tag v0.2.0 && git push --tags) creates a GitHub Release with the .deb.
 name: release
 on:
   push:
@@ -9,7 +9,7 @@ jobs:
   deb:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: ./build-deb.sh
       - run: gh release create "$GITHUB_REF_NAME" dist/*.deb --title "$GITHUB_REF_NAME" --generate-notes
         env:

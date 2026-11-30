@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Claude View: Claude Code u terminalu s vertikalnim tabovima, grid prikazom i obavijestima."""
+"""Claude View: a Linux terminal for Claude Code with vertical tabs, a grid view, live subagent panes and notifications."""
 import json
 import math
 import os
@@ -17,13 +17,13 @@ gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib  # noqa: E402
 
 APP_ID = "io.github.fmikan.ClaudeView"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 CONFIG = os.path.join(GLib.get_user_config_dir(), "claude-view")
 STATE = os.path.join(CONFIG, "state.json")
 
 
 def hook():
-    """Pokreće ga Claude Code hook: proslijedi događaj otvorenoj aplikaciji preko D-Busa."""
+    """Run by a Claude Code hook: forward the event to the running app over D-Bus."""
     try:
         d = json.load(sys.stdin)
         q = (d.get("tool_input") or {}).get("questions") or [{}]
@@ -33,6 +33,16 @@ def hook():
             "kind": d.get("notification_type", ""),
             "text": q[0].get("question") or d.get("message", ""),
             "session": d.get("session_id", ""),
+            "source": d.get("source", ""),
+            "cwd": d.get("cwd", ""),
+            "agent": d.get("agent_id", ""),
+            "agent_type": d.get("agent_type", ""),
+            "transcript": d.get("transcript_path", ""),
+            "agent_transcript": d.get("agent_transcript_path", ""),
+            # Agent results come back to Claude as a "prompt" too; seen formats in Claude Code 2.1:
+            "auto": str(d.get("prompt", "")).lstrip().startswith(
+                ("<task-notification>", "<agent-message", "Another Claude session sent a message")),
+            "bg": sum(1 for t in d.get("background_tasks") or [] if isinstance(t, dict) and t.get("status") == "running"),
         }
         app = Gio.Application(application_id=APP_ID)
         app.register(None)
@@ -40,7 +50,7 @@ def hook():
             app.activate_action("hook", GLib.Variant("s", json.dumps(msg)))
             app.get_dbus_connection().flush_sync(None)
     except Exception:
-        pass  # hook nikad ne smije srušiti Claude, čak i ako app nije upaljen
+        pass  # a hook must never break Claude, even when the app is not running
 
 
 if len(sys.argv) > 1 and sys.argv[1] == "--hook":
@@ -53,11 +63,11 @@ gi.require_version("Adw", "1")
 gi.require_version("Vte", "3.91")
 from gi.repository import Adw, Gdk, GObject, Gtk, Pango, Vte  # noqa: E402
 
-# Ako je app pokrenut iz Claude sesije, ne prenosi njene interne varijable (claude bi odbio start).
+# If the app was started from inside a Claude session, drop that session's internal variables (claude would refuse to start).
 for _k in [k for k in os.environ if re.match(r"CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_CODE_(ENTRYPOINT|EXECPATH|MESSAGING_|SESSION_|CHILD_)", k)]:
     del os.environ[_k]
 
-# Aplikacija pokrenuta iz menija često nema ~/.local/bin u PATH-u, a tamo je claude.
+# Apps launched from the desktop menu often lack ~/.local/bin in PATH, which is where claude lives.
 _path = os.environ.get("PATH", "/usr/bin:/bin").split(":")
 for _p in ("~/.local/bin", "~/.claude/local", "~/.npm-global/bin", "~/bin"):
     _p = os.path.expanduser(_p)
@@ -70,16 +80,24 @@ SOUND = shutil.which("canberra-gtk-play")
 _cmd = f"{shlex.quote(sys.executable)} {shlex.quote(os.path.realpath(__file__))} --hook"
 _h = {"hooks": [{"type": "command", "command": _cmd, "timeout": 10}]}
 HOOKS = json.dumps({"hooks": {
+    "SessionStart": [_h],
     "UserPromptSubmit": [_h],
     "Stop": [_h],
     "Notification": [_h],
+    "SubagentStart": [_h],
+    "SubagentStop": [_h],
     "PreToolUse": [{"matcher": "AskUserQuestion", **_h}],
 }})
 
 URL_RE = r"(https?|file)://[^\s<>\"'`)\]]+[^\s<>\"'`)\].,:;!?]"
 PCRE2_MULTILINE = 0x00000400
+PCRE2_CASELESS = 0x00000008
+COLORS = [("none", "No color"), ("red", "Red"), ("orange", "Orange"), ("green", "Green"),
+          ("blue", "Blue"), ("purple", "Purple")]
+THEMES = [("system", "System", Adw.ColorScheme.DEFAULT), ("dark", "Dark", Adw.ColorScheme.FORCE_DARK),
+          ("light", "Light", Adw.ColorScheme.FORCE_LIGHT)]
 
-PALETTES = {  # fg, bg, 16 ANSI boja
+PALETTES = {  # fg, bg, 16 ANSI colors
     "dark": ("#ECEAE3", "#191918", [
         "#2A2A28", "#E5675C", "#8FBF6A", "#E3B65A", "#6FA8DC", "#C792C9", "#5FBFB5", "#CFCCC4",
         "#5C5A55", "#F28B82", "#A8D58A", "#F0CE7A", "#93C2EC", "#DDAEDD", "#85D6CC", "#FFFFFF"]),
@@ -98,6 +116,9 @@ vte-terminal { padding: 6px 10px; }
 .dot { min-width: 8px; min-height: 8px; border-radius: 4px; background: @warning_color; }
 .tab-row { padding: 6px 4px; }
 .tab-dir { font-size: .8em; color: alpha(@window_fg_color, .6); }
+.swatch { min-width: 10px; min-height: 10px; border-radius: 3px; }
+.c-red { background: #E5675C; } .c-orange { background: #E39A4F; } .c-green { background: #8FBF6A; }
+.c-blue { background: #6FA8DC; } .c-purple { background: #C792C9; }
 """
 
 
@@ -108,7 +129,7 @@ def rgba(s):
 
 
 def pick_font(widget):
-    """Nerd Font ako postoji, inače sistemski monospace (ako je stvarno monospace), inače Monospace 11."""
+    """A Nerd Font if installed, else the system monospace font (if it really is monospace), else Monospace 11."""
     fams = {f.get_name(): f for f in widget.get_pango_context().list_families()}
     nerd = sorted(n for n, f in fams.items() if "Nerd Font" in n and f.is_monospace())
     if nerd:
@@ -124,21 +145,37 @@ def pick_font(widget):
 
 
 def banners_on():
-    """GNOME 'Ne ometaj' gasi bannere; tada ni zvuk ne puštamo."""
+    """GNOME "Do Not Disturb" turns banners off; then we stay quiet too."""
     try:
         return Gio.Settings.new("org.gnome.desktop.notifications").get_boolean("show-banners")
     except Exception:
         return True
 
 
+def tool_summary(inp):
+    for k in ("command", "file_path", "pattern", "path", "url", "query", "description", "prompt"):
+        if isinstance(inp, dict) and inp.get(k):
+            return " ".join(str(inp[k]).split())[:160]
+    return ""
+
+
+def is_mono(item):
+    return (item.get_family() if isinstance(item, Pango.FontFace) else item).is_monospace()
+
+
 class Tab:
     _ids = 0
 
-    def __init__(self, win, cwd, kind, session=None):
+    def __init__(self, win, cwd, kind, session=None, args=(), name="", color="none", pinned=False, in_grid=True,
+                 parent=None, agent=None):
         Tab._ids += 1
         self.id = str(Tab._ids)
-        self.win, self.cwd, self.kind, self.session = win, cwd, kind, session
+        self.win, self.cwd, self.kind, self.session, self.args = win, cwd, kind, session, list(args)
+        self.name, self.color, self.pinned, self.in_grid = name, color, pinned, in_grid
         self.pid, self.title, self.busy, self.attn, self.last_sound = None, "", False, False, 0.0
+        self.branch, self.dirty, self.git_running = "", False, False
+        self.parent, self.agents, self.agent, self.done, self.menu = parent, [], agent, False, None
+        self.done_at = 0.0
 
         t = self.term = Vte.Terminal(hexpand=True, vexpand=True, scrollback_lines=20000,
                                      allow_hyperlink=True, audible_bell=False)
@@ -162,44 +199,92 @@ class Tab:
         drop.connect("drop", self.on_drop)
         t.add_controller(drop)
 
-        # Pločica: naslov (vidljiv samo u gridu) + terminal + scrollbar.
-        self.tile_title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, css_classes=["tile-title"])
+        # Tile: header (shown when several tiles are visible) + terminal + scrollbar.
+        self.tile_swatch = Gtk.Box(css_classes=["swatch"], valign=Gtk.Align.CENTER)
+        self.tile_title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, hexpand=True)
+        self.tile_head = Gtk.Box(spacing=6, css_classes=["tile-title"])
+        self.tile_head.append(self.tile_swatch)
+        self.tile_head.append(self.tile_title)
         inner = Gtk.Box()
         inner.append(t)
         inner.append(Gtk.Scrollbar(orientation=Gtk.Orientation.VERTICAL, adjustment=t.get_vadjustment()))
         self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["tile"], overflow=Gtk.Overflow.HIDDEN)
-        self.box.append(self.tile_title)
+        self.box.append(self.tile_head)
         self.box.append(inner)
 
-        # Red u bočnoj traci: status (spinner / točka) + naslov + mapa + zatvori.
+        # Sidebar row: color, status (spinner / dot), title + folder/branch, pin, grid checkbox, close.
+        self.swatch = Gtk.Box(css_classes=["swatch"], valign=Gtk.Align.CENTER)
         self.status = Gtk.Stack(hhomogeneous=True, vhomogeneous=True, valign=Gtk.Align.CENTER)
         self.status.add_named(Gtk.Box(width_request=16), "idle")
         self.status.add_named(Gtk.Spinner(spinning=True), "busy")
         self.status.add_named(Gtk.Box(css_classes=["dot"], halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER), "attn")
+        self.status.add_named(Gtk.Label(label="✓", css_classes=["dim-label"]), "done")
         self.row_title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
         self.row_dir = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.START, css_classes=["tab-dir"])
         texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
         texts.append(self.row_title)
         texts.append(self.row_dir)
-        close = Gtk.Button(icon_name="window-close-symbolic", valign=Gtk.Align.CENTER,
-                           css_classes=["flat", "circular"], tooltip_text="Zatvori tab")
-        close.connect("clicked", lambda *_: win.close_tab(self))
+        self.pin_icon = Gtk.Image(icon_name="view-pin-symbolic", tooltip_text="Pinned")
+        self.grid_check = Gtk.CheckButton(active=in_grid, valign=Gtk.Align.CENTER, tooltip_text="Show in grid")
+        self.grid_check.connect("toggled", self.on_grid_check)
+        self.close_btn = Gtk.Button(icon_name="window-close-symbolic", valign=Gtk.Align.CENTER,
+                                    css_classes=["flat", "circular"], tooltip_text="Close tab")
+        self.close_btn.connect("clicked", lambda *_: win.close_tab(self))
         rbox = Gtk.Box(spacing=8, css_classes=["tab-row"])
-        for w in (self.status, texts, close):
+        for w in (self.swatch, self.status, texts, self.pin_icon, self.grid_check, self.close_btn):
             rbox.append(w)
         self.row = Gtk.ListBoxRow(child=rbox)
         self.row.tab = self
-
         self.recolor()
+
+        if kind == "agent":
+            # Subagent view: read-only, filled from the agent's transcript.
+            t.set_input_enabled(False)
+            t.feed(b"\x1b[?25l")  # hide the cursor, nothing is typed here
+            rbox.set_margin_start(20)
+            self.busy, self.tail_pos, self.hidden, self.prompted = True, 0, set(), False
+            self.refresh()
+            GLib.timeout_add(400, self.tail)
+            return
+
+        # Right-click a tab: rename, pin, color, close.
+        acts = Gio.SimpleActionGroup()
+        for aname, fn in (("rename", self.rename), ("close", lambda: win.close_tab(self))):
+            a = Gio.SimpleAction.new(aname, None)
+            a.connect("activate", lambda *_, fn=fn: fn())
+            acts.add_action(a)
+        pin = Gio.SimpleAction.new_stateful("pin", None, GLib.Variant("b", pinned))
+        pin.connect("change-state", lambda a, v: (a.set_state(v), self.set_pinned(v.get_boolean())))
+        acts.add_action(pin)
+        col = Gio.SimpleAction.new_stateful("color", GLib.VariantType("s"), GLib.Variant("s", color))
+        col.connect("change-state", lambda a, v: (a.set_state(v), self.set_color(v.get_string())))
+        acts.add_action(col)
+        self.row.insert_action_group("tab", acts)
+        self.menu = Gtk.PopoverMenu.new_from_model(win.app.tab_menu)
+        self.menu.set_has_arrow(False)
+        self.menu.set_parent(rbox)
+        rclick = Gtk.GestureClick(button=3)
+        rclick.connect("pressed", self.on_row_menu)
+        rbox.add_controller(rclick)
+
+        # Drag a tab onto another tab to move it.
+        src = Gtk.DragSource(actions=Gdk.DragAction.MOVE)
+        src.connect("prepare", lambda *_: Gdk.ContentProvider.new_for_value(GObject.Value(GObject.TYPE_STRING, self.id)))
+        self.row.add_controller(src)
+        dst = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
+        dst.connect("drop", lambda _, v, *a: win.move_tab(v, self) or True)
+        self.row.add_controller(dst)
+
         self.refresh()
         self.spawn()
+        self.refresh_git()
 
     def spawn(self):
         if self.kind == "claude" and CLAUDE:
-            argv = [CLAUDE, "--settings", HOOKS] + (["--resume", self.session] if self.session else [])
+            argv = [CLAUDE, "--settings", HOOKS] + (["--resume", self.session] if self.session else self.args)
         else:
             if self.kind == "claude":
-                self.term.feed(b"\x1b[1mclaude nije pronaden.\x1b[0m Instaliraj ga pa otvori novi tab:\r\n"
+                self.term.feed(b"\x1b[1mclaude was not found.\x1b[0m Install it, then open a new tab:\r\n"
                                b"  curl -fsSL https://claude.ai/install.sh | bash\r\n\r\n")
             argv = [os.environ.get("SHELL") or "/bin/bash"]
         env = [f"{k}={v}" for k, v in os.environ.items()] + [
@@ -210,7 +295,7 @@ class Tab:
 
     def on_spawned(self, term, pid, error, *_):
         if error:
-            term.feed(f"\r\nNe mogu pokrenuti: {error.message}\r\n".encode())
+            term.feed(f"\r\nCould not start: {error.message}\r\n".encode())
         else:
             self.pid = pid
 
@@ -223,26 +308,127 @@ class Tab:
 
     @property
     def dir(self):
-        uri = self.term.get_current_directory_uri()  # shell tabovi javljaju cd preko OSC 7
+        uri = self.term.get_current_directory_uri()  # shell tabs report cd via OSC 7
         return GLib.filename_from_uri(uri)[0] if uri else self.cwd
 
     @property
     def label(self):
-        return self.title or os.path.basename(self.dir.rstrip("/")) or "/"
+        return self.name or self.title or os.path.basename(self.dir.rstrip("/")) or "/"
 
     def on_title(self, term):
-        # Claude stavlja ✳ / spinner ispred teme razgovora; makni simbole.
+        # Claude puts ✳ or a spinner before the conversation topic; strip the symbols.
         self.title = re.sub(r"^[^\w(\[]+", "", term.get_window_title() or "").strip()
         self.refresh()
         self.win.update_title()
 
     def refresh(self):
-        icon = "" if self.kind == "claude" else "$ "
-        self.row_title.set_label(icon + self.label)
-        self.tile_title.set_label(icon + self.label)
-        self.row_dir.set_label(self.dir.replace(GLib.get_home_dir(), "~", 1))
-        self.status.set_visible_child_name("attn" if self.attn else "busy" if self.busy else "idle")
+        prefix = {"claude": "", "shell": "$ ", "agent": "↳ "}[self.kind]
+        self.row_title.set_label(prefix + self.label)
+        self.tile_title.set_label(prefix + self.label)
+        sub = self.dir.replace(GLib.get_home_dir(), "~", 1)
+        if self.agent:
+            sub = f"{self.agent['type']}  ·  {'done' if self.done else 'working'}"
+        elif self.branch:
+            sub += f"  ·  {self.branch}{'*' if self.dirty else ''}"
+        self.row_dir.set_label(sub)
+        self.row_dir.set_tooltip_text(sub + ("\n* = uncommitted changes" if self.dirty else ""))
+        self.status.set_visible_child_name(
+            "attn" if self.attn else "busy" if self.busy else "done" if self.done else "idle")
         (self.box.add_css_class if self.attn else self.box.remove_css_class)("attn")
+        for sw in (self.swatch, self.tile_swatch):
+            sw.set_css_classes(["swatch", f"c-{self.color}"])  # c-none is transparent, so rows stay aligned
+        self.tile_swatch.set_visible(self.color != "none")
+        self.pin_icon.set_visible(self.pinned)
+        self.close_btn.set_visible(not self.pinned)
+
+    def refresh_git(self):
+        if self.git_running or self.agent:
+            return
+        try:  # --no-optional-locks: don't grab the index lock while Claude runs git
+            p = Gio.Subprocess.new(["git", "--no-optional-locks", "-C", self.dir, "status", "--porcelain", "--branch"],
+                                   Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
+        except GLib.Error:
+            return  # git is not installed
+        self.git_running = True
+        p.communicate_utf8_async(None, None, self.on_git)
+
+    def on_git(self, p, res):
+        self.git_running = False
+        try:
+            out = p.communicate_utf8_finish(res)[1] or ""
+        except GLib.Error:
+            return
+        lines = out.splitlines() if p.get_successful() else []
+        head = lines[0][3:] if lines and lines[0].startswith("## ") else ""
+        branch = head.split("...")[0].removeprefix("No commits yet on ").removeprefix("Initial commit on ")
+        if (branch, len(lines) > 1) != (self.branch, self.dirty):
+            self.branch, self.dirty = branch, len(lines) > 1
+            self.refresh()
+            self.win.update_title()
+
+    def tail(self, final=False):
+        """Read new lines of the agent transcript (JSONL) and print them to the terminal."""
+        base = self.agent["path"].removesuffix(".jsonl")
+        if not self.name:
+            try:
+                with open(base + ".meta.json") as f:
+                    self.name = json.load(f).get("description", "")
+                self.refresh()
+                self.win.update_title()
+            except (OSError, ValueError):
+                pass
+        try:
+            with open(self.agent["path"], "rb") as f:
+                f.seek(self.tail_pos)
+                data = f.read()
+        except OSError:
+            return not self.done  # the file does not exist yet
+        end = len(data) if final else data.rfind(b"\n") + 1  # whole lines only, the rest next time
+        self.tail_pos += end
+        for line in data[:end].splitlines():
+            try:
+                self.render(json.loads(line))
+            except (ValueError, AttributeError, TypeError):
+                pass
+        return not self.done
+
+    def render(self, d):
+        c = (d.get("message") or {}).get("content")
+        out = []
+        if d.get("type") == "user" and isinstance(c, str):
+            if self.prompted:
+                return  # later plain user messages are Claude's internal nudges to the agent
+            self.prompted = True
+            out.append(f"\x1b[2m▶ {c.strip()[:600]}\x1b[0m")
+        elif d.get("type") in ("user", "assistant") and isinstance(c, list):
+            for b in c:
+                k = b.get("type")
+                if k == "text" and b.get("text", "").strip():
+                    out.append(b["text"].strip())
+                elif k == "tool_use" and b.get("name") == "SubagentHandback":
+                    # The agent's final report to Claude; show it as text, hide the tool's JSON reply.
+                    self.hidden.add(b.get("id"))
+                    out.append(f"\x1b[1;35m● Report\x1b[0m\n{(b.get('input') or {}).get('message', '').strip()}")
+                elif k == "tool_use":
+                    out.append(f"\x1b[1;36m● {b.get('name')}\x1b[0m {tool_summary(b.get('input'))}")
+                elif k == "tool_result" and b.get("tool_use_id") in self.hidden:
+                    pass
+                elif k == "tool_result":
+                    res = b.get("content")
+                    if isinstance(res, list):
+                        res = "\n".join(x.get("text", "") for x in res if isinstance(x, dict))
+                    lines = str(res or "").strip().splitlines()
+                    body = "\n".join("  " + ln[:300] for ln in lines[:6])
+                    more = f"\n  … {len(lines) - 6} more lines" if len(lines) > 6 else ""
+                    out.append(f"\x1b[{'31' if b.get('is_error') else '2'}m{body}{more}\x1b[0m")
+        if out:
+            self.term.feed(("\n\n".join(out) + "\n\n").replace("\n", "\r\n").encode())
+
+    def finish(self):
+        self.tail(final=True)  # pick up the last lines, even without a trailing newline
+        self.done, self.busy, self.done_at = True, False, time.monotonic()
+        self.term.feed("\x1b[1;32m✓ Done\x1b[0m\r\n".encode())
+        self.refresh()
 
     def set_busy(self, busy):
         self.busy = busy
@@ -251,13 +437,51 @@ class Tab:
     def set_attn(self, attn):
         self.attn = attn
         self.refresh()
+        self.win.update_badge()
+
+    def set_name(self, name):
+        self.name = name
+        self.refresh()
+        self.win.update_title()
+        self.win.save()
+
+    def set_color(self, color):
+        self.color = color
+        self.refresh()
+        self.win.save()
+
+    def set_pinned(self, pinned):
+        self.pinned = pinned
+        self.refresh()
+        self.win.sort_tabs()
+
+    def on_grid_check(self, btn):
+        self.in_grid = btn.get_active()
+        self.win.relayout()
+        self.win.save()
+
+    def rename(self):
+        entry = Gtk.Entry(text=self.label, activates_default=True)
+        d = Adw.AlertDialog(heading="Rename tab", body="Leave it empty to use the automatic name.", extra_child=entry)
+        d.add_response("cancel", "Cancel")
+        d.add_response("ok", "Save")
+        d.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+        d.set_default_response("ok")
+        d.connect("response", lambda _, r: r == "ok" and self.set_name(entry.get_text().strip()))
+        d.present(self.win)
+
+    def on_row_menu(self, gesture, n, x, y):
+        r = Gdk.Rectangle()
+        r.x, r.y, r.width, r.height = int(x), int(y), 1, 1
+        self.menu.set_pointing_to(r)
+        self.menu.popup()
 
     def recolor(self):
         fg, bg, pal = PALETTES["dark" if Adw.StyleManager.get_default().get_dark() else "light"]
         self.term.set_colors(rgba(fg), rgba(bg), [rgba(c) for c in pal])
 
     def on_key(self, ctl, keyval, code, state):
-        # Shift+Enter = novi red u Claude promptu (Claude to čita kao Meta+Enter).
+        # Shift+Enter = newline in the Claude prompt (Claude reads it as Meta+Enter).
         if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and state & Gdk.ModifierType.SHIFT_MASK \
                 and not state & Gdk.ModifierType.CONTROL_MASK:
             self.term.feed_child(b"\x1b\r")
@@ -273,7 +497,7 @@ class Tab:
             gesture.set_state(Gtk.EventSequenceState.CLAIMED)
 
     def on_drop(self, target, files, x, y):
-        # Povuci datoteku/sliku u terminal -> zalijepi putanju (Claude zna čitati slike).
+        # Drop a file or image on the terminal -> paste its path (Claude can read images).
         paths = [f.get_path() for f in files.get_files() if f.get_path()]
         self.term.paste_text(" ".join(shlex.quote(p) for p in paths) + " ")
         return True
@@ -282,51 +506,78 @@ class Tab:
 class Window(Adw.ApplicationWindow):
     def __init__(self, app, state):
         super().__init__(application=app, default_width=1280, default_height=800, title="Claude View")
-        self.app, self.tabs, self.current, self.quitting = app, [], None, False
+        self.app, self.tabs, self.current, self.quitting, self.badge, self.shown = app, [], None, False, 0, 0
         self.zoom, self.grid_mode = state.get("zoom", 1.0), state.get("grid", False)
-        self.font = pick_font(self)
+        self.font_str, self.theme = state.get("font"), state.get("theme", "system")
+        self.agents_split = state.get("agents_split", True)
+        self.font = Pango.FontDescription.from_string(self.font_str) if self.font_str else pick_font(self)
+        self.set_theme(self.theme)
 
         self.listbox = Gtk.ListBox(css_classes=["navigation-sidebar"])
+        self.listbox.set_sort_func(lambda a, b: self.flat().index(a.tab) - self.flat().index(b.tab))
         self.listbox.connect("row-selected", lambda _, r: r and r.tab is not self.current and self.select(r.tab))
         add_menu = Gio.Menu()
-        add_menu.append("Claude u mapi…", "app.new-claude-in")
-        add_menu.append("Običan terminal", "app.new-shell")
+        add_menu.append("Claude in folder…", "app.new-claude-in")
+        add_menu.append("Claude in a new git worktree", "app.new-worktree")
+        add_menu.append("Resume a conversation…", "app.resume")
+        add_menu.append("Plain terminal", "app.new-shell")
         add = Adw.SplitButton(icon_name="list-add-symbolic", menu_model=add_menu,
-                              tooltip_text="Novi Claude tab (Ctrl+Shift+T)", action_name="app.new-claude")
+                              tooltip_text="New Claude tab (Ctrl+Shift+T)", action_name="app.new-claude")
         side_head = Adw.HeaderBar(show_title=False)
         side_head.pack_start(add)
         side = Adw.ToolbarView(content=Gtk.ScrolledWindow(child=self.listbox, hscrollbar_policy=Gtk.PolicyType.NEVER))
         side.add_top_bar(side_head)
 
         self.wtitle = Adw.WindowTitle()
-        sidebar_btn = Gtk.ToggleButton(icon_name="sidebar-show-symbolic", tooltip_text="Bočna traka (F9)")
+        sidebar_btn = Gtk.ToggleButton(icon_name="sidebar-show-symbolic", tooltip_text="Sidebar (F9)")
         self.grid_btn = Gtk.ToggleButton(icon_name="view-grid-symbolic", active=self.grid_mode,
-                                         tooltip_text="Svi tabovi na jednom ekranu (Ctrl+Shift+G)")
+                                         tooltip_text="All tabs on one screen (Ctrl+Shift+G)")
         self.grid_btn.connect("toggled", lambda b: self.set_grid(b.get_active()))
         main_menu = Gio.Menu()
-        main_menu.append("Zvuk obavijesti", "app.sound")
-        main_menu.append("Prečaci tipkovnice", "app.shortcuts")
-        main_menu.append("O aplikaciji", "app.about")
+        main_menu.append("Find in terminal", "app.search")
+        main_menu.append("Preferences", "app.prefs")
+        main_menu.append("Keyboard shortcuts", "app.shortcuts")
+        main_menu.append("About", "app.about")
         head = Adw.HeaderBar(title_widget=self.wtitle)
         head.pack_start(sidebar_btn)
         head.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=main_menu))
         head.pack_end(self.grid_btn)
+
+        self.search = Gtk.SearchEntry(placeholder_text="Find in terminal", hexpand=True)
+        self.search.connect("search-changed", lambda *_: self.find(None))
+        self.search.connect("activate", lambda *_: self.find(True))
+        self.search.connect("previous-match", lambda *_: self.find(True))
+        self.search.connect("next-match", lambda *_: self.find(False))
+        self.search.connect("stop-search", lambda *_: self.search_bar.set_search_mode(False))
+        sbox = Gtk.Box(spacing=6)
+        sbox.append(self.search)
+        for icon, tip, older in (("go-up-symbolic", "Older (Enter)", True), ("go-down-symbolic", "Newer", False)):
+            b = Gtk.Button(icon_name=icon, tooltip_text=tip)
+            b.connect("clicked", lambda *_, o=older: self.find(o))
+            sbox.append(b)
+        self.search_bar = Gtk.SearchBar(child=sbox, show_close_button=True)
+        self.search_bar.connect_entry(self.search)
+        self.search_bar.connect("notify::search-mode-enabled", self.on_search_mode)
+
         self.grid = Gtk.Grid(row_homogeneous=True, column_homogeneous=True, css_classes=["tiles"])
         content = Adw.ToolbarView(content=self.grid)
         content.add_top_bar(head)
+        content.add_top_bar(self.search_bar)
 
         self.split = Adw.OverlaySplitView(sidebar=side, content=content, max_sidebar_width=300)
         self.split.bind_property("show-sidebar", sidebar_btn, "active",
                                  GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
-        self.set_content(self.split)
+        self.toasts = Adw.ToastOverlay(child=self.split)
+        self.set_content(self.toasts)
         self.connect("close-request", self.on_close_request)
         self.connect("notify::is-active", lambda *_: self.is_active() and self.current and self.current.set_attn(False))
-        Adw.StyleManager.get_default().connect("notify::dark", lambda *_: [t.recolor() for t in self.tabs])
+        Adw.StyleManager.get_default().connect("notify::dark", lambda *_: [t.recolor() for t in self.flat()])
+        GLib.timeout_add_seconds(5, self.poll_git)
 
-    # --- tabovi ---
-    def add_tab(self, cwd=None, kind="claude", session=None, select=True):
+    # --- tabs ---
+    def add_tab(self, cwd=None, kind="claude", select=True, **opts):
         cwd = cwd or (self.current.dir if self.current else GLib.get_home_dir())
-        tab = Tab(self, cwd, kind, session)
+        tab = Tab(self, cwd, kind, **opts)
         self.tabs.append(tab)
         self.listbox.append(tab.row)
         self.grid.attach(tab.box, 0, 0, 1, 1)
@@ -337,6 +588,20 @@ class Window(Adw.ApplicationWindow):
         self.save()
         return tab
 
+    def flat(self):
+        """All tabs in sidebar order: each main tab followed by its agents."""
+        return [x for t in self.tabs for x in (t, *t.agents)]
+
+    def add_agent(self, parent, agent):
+        ag = Tab(self, parent.cwd, "agent", parent=parent, agent=agent, color=parent.color)
+        parent.agents.append(ag)
+        self.listbox.append(ag.row)
+        self.grid.attach(ag.box, 0, 0, 1, 1)
+        self.relayout()
+
+    def tab_by_id(self, tab_id):
+        return next((t for t in self.tabs if t.id == tab_id), None)
+
     def select(self, tab):
         self.current = tab
         tab.set_attn(False)
@@ -344,67 +609,125 @@ class Window(Adw.ApplicationWindow):
         if self.listbox.get_selected_row() is not tab.row:
             self.listbox.select_row(tab.row)
         self.relayout()
+        if self.search_bar.get_search_mode():
+            self.find(None)
         if not tab.term.has_focus():
             tab.term.grab_focus()
         if self.split.get_collapsed():
             self.split.set_show_sidebar(False)
 
     def close_tab(self, tab):
+        if tab.agent:
+            self.remove_tab(tab)  # closes the view only, the agent keeps running
+            return
+
         def go():
             tab.kill()
             self.remove_tab(tab)
         if tab.busy:
-            self.confirm("Claude još radi u ovom tabu", "Zatvaranjem prekidaš što trenutno radi.", go)
+            self.confirm("Claude is still working in this tab", "Closing it interrupts what it is doing.", go)
+        elif tab.pinned:
+            self.confirm("Close pinned tab?", tab.label, go)
         else:
             go()
 
-    def remove_tab(self, tab):
-        if tab not in self.tabs or self.quitting:
-            return
-        i = self.tabs.index(tab)
-        self.tabs.remove(tab)
+    def drop_widgets(self, tab):
+        tab.done = True  # stops transcript tailing in agent views
+        if tab.menu:
+            tab.menu.unparent()
         self.listbox.remove(tab.row)
         self.grid.remove(tab.box)
+
+    def remove_tab(self, tab):
+        if self.quitting:
+            return
+        if tab.parent:
+            if tab in tab.parent.agents:
+                tab.parent.agents.remove(tab)
+                self.drop_widgets(tab)
+                if tab is self.current:
+                    self.current = None
+                    self.select(tab.parent)
+                else:
+                    self.relayout()
+            return
+        if tab not in self.tabs:
+            return
+        was_current = self.current is tab or self.current in tab.agents
+        i = self.tabs.index(tab)
+        self.tabs.remove(tab)
+        for t in (tab, *tab.agents):
+            self.drop_widgets(t)
         self.app.withdraw_notification(tab.id)
+        self.update_badge()
         if not self.tabs:
             self.save()
             self.quitting = True
             self.close()
             return
-        if tab is self.current:
+        if was_current:
             self.current = None
             self.select(self.tabs[min(i, len(self.tabs) - 1)])
         else:
             self.relayout()
         self.save()
 
+    def move_tab(self, src_id, target):
+        src = self.tab_by_id(src_id)
+        if src and src is not target:
+            j = self.tabs.index(target)
+            self.tabs.remove(src)
+            self.tabs.insert(j, src)  # moving down lands after the target, moving up before it
+            self.sort_tabs()
+
+    def sort_tabs(self):
+        self.tabs.sort(key=lambda t: not t.pinned)  # stable: pinned on top, the rest keep their order
+        self.listbox.invalidate_sort()
+        self.relayout()
+        self.save()
+
     def relayout(self):
-        shown = self.tabs if self.grid_mode else [self.current]
-        cols = max(1, math.ceil(math.sqrt(len(shown))))
+        flat, cur = self.flat(), self.current
+        root = cur.parent or cur
+        if self.grid_mode:
+            shown = [t for t in flat if t.in_grid or t is cur]
+            cols = max(1, math.ceil(math.sqrt(len(shown))))
+            # (column, row, width, height); the last tile fills its row
+            cells = [(i % cols, i // cols, cols - i % cols if i == len(shown) - 1 else 1, 1) for i in range(len(shown))]
+        elif root.agents and self.agents_split:
+            shown = [root, *root.agents]  # main tab on the left (2/3), agents stacked on the right
+            cells = [(0, 0, 2, len(root.agents))] + [(2, i, 1, 1) for i in range(len(root.agents))]
+        else:
+            shown, cells = [cur], [(0, 0, 1, 1)]
+        multi = len(shown) > 1
         lm = self.grid.get_layout_manager()
-        for t in self.tabs:
+        for t in flat:
             t.box.set_visible(t in shown)
-            (t.box.add_css_class if t is self.current else t.box.remove_css_class)("current")
-        for i, t in enumerate(shown):
+            (t.box.add_css_class if t is cur else t.box.remove_css_class)("current")
+            t.tile_head.set_visible(multi)
+            t.grid_check.set_visible(self.grid_mode)
+        for t, (c, r, w, h) in zip(shown, cells):
             lc = lm.get_layout_child(t.box)
-            lc.set_column(i % cols)
-            lc.set_row(i // cols)
-            lc.set_column_span(cols - i % cols if i == len(shown) - 1 else 1)  # zadnji popuni red
-        sp = 6 if self.grid_mode else 0
+            lc.set_column(c)
+            lc.set_row(r)
+            lc.set_column_span(w)
+            lc.set_row_span(h)
+        sp = 6 if multi else 0
         self.grid.set_row_spacing(sp)
         self.grid.set_column_spacing(sp)
         for m in ("top", "bottom", "start", "end"):
             getattr(self.grid, f"set_margin_{m}")(sp)
-        (self.grid.add_css_class if self.grid_mode else self.grid.remove_css_class)("grid")
-        for t in self.tabs:
-            t.tile_title.set_visible(self.grid_mode)
+        (self.grid.add_css_class if multi else self.grid.remove_css_class)("grid")
+        self.shown = len(shown)
         self.update_title()
 
     def update_title(self):
+        if not self.current:
+            return
         if self.grid_mode:
-            self.wtitle.set_title(f"Sve sesije ({len(self.tabs)})")
-            self.wtitle.set_subtitle(self.current.label if self.current else "")
-        elif self.current:
+            self.wtitle.set_title(f"Grid  ·  {self.shown} of {len(self.flat())}")
+            self.wtitle.set_subtitle(self.current.label)
+        else:
             self.wtitle.set_title(self.current.label)
             self.wtitle.set_subtitle(self.current.row_dir.get_label())
 
@@ -418,27 +741,98 @@ class Window(Adw.ApplicationWindow):
         self.save()
 
     def cycle(self, step):
-        if self.tabs:
-            self.select(self.tabs[(self.tabs.index(self.current) + step) % len(self.tabs)])
+        flat = self.flat()
+        if flat:
+            self.select(flat[(flat.index(self.current) + step) % len(flat)])
 
-    # --- hookovi i obavijesti ---
+    def poll_git(self):
+        for t in self.tabs:
+            t.refresh_git()
+        return not self.quitting
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=text))
+
+    # --- search ---
+    def find(self, older):
+        if not self.current:
+            return
+        t, text = self.current.term, self.search.get_text()
+        if older is None:  # text or tab changed
+            rx = Vte.Regex.new_for_search(re.escape(text), -1, PCRE2_MULTILINE | PCRE2_CASELESS) if text else None
+            t.search_set_regex(rx, 0)
+            t.search_set_wrap_around(True)
+            older = True
+        if not text:
+            return
+        if older:
+            t.search_find_previous()
+        else:
+            t.search_find_next()
+
+    def on_search_mode(self, bar, _):
+        if not bar.get_search_mode() and self.current:
+            self.current.term.search_set_regex(None, 0)
+            self.current.term.grab_focus()
+
+    # --- preferences ---
+    def set_font(self, fd):
+        self.font, self.font_str = fd, fd.to_string()
+        for t in self.flat():
+            t.term.set_font(fd)
+        self.save()
+
+    def set_theme(self, key):
+        self.theme = key
+        Adw.StyleManager.get_default().set_color_scheme(next(s for k, _, s in THEMES if k == key))
+        if self.tabs:
+            self.save()
+
+    # --- hooks and notifications ---
     def on_hook(self, m):
-        tab = next((t for t in self.tabs if t.id == m.get("tab")), None)
+        tab = self.tab_by_id(m.get("tab"))
         if not tab:
             return
         ev = m.get("event")
-        if ev == "UserPromptSubmit":
-            tab.session = m.get("session") or tab.session  # tek kad razgovor postoji vrijedi ga nastaviti
+        if ev == "SessionStart":
+            # Session folder (a new one for worktrees) and a resumed conversation.
+            cwd = m.get("cwd")
+            if cwd and cwd != tab.cwd and os.path.isdir(cwd):
+                tab.cwd = cwd
+                tab.refresh()
+                tab.refresh_git()
+                self.update_title()
+            if m.get("source") == "resume":
+                tab.session = m.get("session") or tab.session
+            self.save()
+        elif ev == "UserPromptSubmit":
+            tab.session = m.get("session") or tab.session  # only worth resuming once the conversation exists
+            # A real new message clears finished agents. Agent results also arrive as prompts, so skip
+            # known result formats and anything right after an agent finished (unknown future formats).
+            just_done = any(time.monotonic() - a.done_at < 10 for a in tab.agents if a.done)
+            if not m.get("auto") and not just_done:
+                for a in [a for a in tab.agents if a.done]:
+                    self.remove_tab(a)
             tab.set_busy(True)
             self.save()
-            return
-        if ev == "Stop":
+        elif ev == "SubagentStart" and m.get("agent") and m.get("transcript"):
+            path = os.path.join(m["transcript"].removesuffix(".jsonl"), "subagents", f"agent-{m['agent']}.jsonl")
+            self.add_agent(tab, {"id": m["agent"], "type": m.get("agent_type") or "agent", "path": path})
+        elif ev == "SubagentStop":
+            ag = next((a for a in tab.agents if a.agent["id"] == m.get("agent")), None)
+            if ag:
+                ag.agent["path"] = m.get("agent_transcript") or ag.agent["path"]
+                ag.finish()
+        elif ev == "Stop":
+            tab.refresh_git()
+            if m.get("bg"):
+                return  # agents still run in the background; Claude continues when they finish
             tab.set_busy(False)
-            self.alert(tab, "Gotov je i čeka tebe.")
+            self.alert(tab, "Finished and waiting for you.")
         elif ev == "PreToolUse":
-            self.alert(tab, "Pitanje: " + (m.get("text") or "Claude te nešto pita."))
+            self.alert(tab, "Question: " + (m.get("text") or "Claude has a question."))
         elif ev == "Notification" and m.get("kind") not in ("idle_prompt", "auth_success"):
-            self.alert(tab, m.get("text") or "Claude treba tvoju pažnju.")
+            self.alert(tab, m.get("text") or "Claude needs your attention.")
 
     def alert(self, tab, text):
         if self.is_active() and tab is self.current:
@@ -447,34 +841,48 @@ class Window(Adw.ApplicationWindow):
         if self.app.sound_on() and SOUND and banners_on() and time.monotonic() - tab.last_sound > 2:
             tab.last_sound = time.monotonic()
             subprocess.Popen([SOUND, "-i", "message-new-instant"], stderr=subprocess.DEVNULL)
-        if self.is_active() and self.grid_mode:
-            return  # pločica je vidljiva i već svijetli
+        if self.is_active() and self.grid_mode and tab.box.get_visible():
+            return  # the tile is visible and already highlighted
         n = Gio.Notification.new(f"Claude: {tab.label}")
         n.set_body(text)
         n.set_priority(Gio.NotificationPriority.HIGH)
         n.set_default_action_and_target("app.focus-tab", GLib.Variant("s", tab.id))
-        self.app.send_notification(tab.id, n)  # isti id zamjenjuje staru obavijest tog taba
+        self.app.send_notification(tab.id, n)  # the same id replaces this tab's previous notification
+
+    def update_badge(self):
+        """Number of tabs waiting for you, shown on the dock icon (Ubuntu Dock / Dash to Dock / Plank)."""
+        n = sum(t.attn for t in self.tabs)
+        if n == self.badge:
+            return
+        self.badge = n
+        props = {"count": GLib.Variant("x", n), "count-visible": GLib.Variant("b", n > 0),
+                 "urgent": GLib.Variant("b", n > 0)}
+        self.app.get_dbus_connection().emit_signal(
+            None, "/io/github/fmikan/ClaudeView/launcher", "com.canonical.Unity.LauncherEntry", "Update",
+            GLib.Variant("(sa{sv})", (f"application://{APP_ID}.desktop", props)))
 
     def focus_tab(self, tab_id):
-        tab = next((t for t in self.tabs if t.id == tab_id), None)
+        tab = self.tab_by_id(tab_id)
         self.present()
         if tab:
             self.select(tab)
 
-    # --- stanje i zatvaranje ---
+    # --- state and closing ---
     def save(self):
         if self.quitting:
             return
         data = {"zoom": self.zoom, "grid": self.grid_mode, "sound": self.app.sound_on(),
-                "tabs": [{"cwd": t.dir, "kind": t.kind, "session": t.session} for t in self.tabs]}
+                "font": self.font_str, "theme": self.theme, "agents_split": self.agents_split,
+                "tabs": [{"cwd": t.dir, "kind": t.kind, "session": t.session, "name": t.name,
+                          "color": t.color, "pinned": t.pinned, "grid": t.in_grid} for t in self.tabs]}
         os.makedirs(CONFIG, exist_ok=True)
         with open(STATE + ".tmp", "w") as f:
             json.dump(data, f, indent=1)
         os.replace(STATE + ".tmp", STATE)
 
     def on_close_request(self, _):
-        if self.quitting:
-            return False
+        if self.quitting or self.get_visible_dialog():
+            return False  # Adw closes the open dialog first, the window stays
         busy = sum(t.busy for t in self.tabs)
 
         def go():
@@ -485,18 +893,17 @@ class Window(Adw.ApplicationWindow):
         if not busy:
             go()
             return False
-        self.confirm(f"Claude još radi ({busy})", "Tabovi se vraćaju kad ponovno otvoriš aplikaciju, "
-                     "ali ono što Claude trenutno radi bit će prekinuto.", lambda: (go(), self.destroy()))
+        self.confirm(f"Claude is still working ({busy})", "Tabs come back when you reopen the app, "
+                     "but whatever Claude is doing right now will be interrupted.", lambda: (go(), self.destroy()))
         return True
 
     def confirm(self, heading, body, on_yes):
         d = Adw.AlertDialog(heading=heading, body=body)
-        d.add_response("cancel", "Odustani")
-        d.add_response("yes", "Zatvori")
+        d.add_response("cancel", "Cancel")
+        d.add_response("yes", "Close")
         d.set_response_appearance("yes", Adw.ResponseAppearance.DESTRUCTIVE)
         d.connect("response", lambda _, r: r == "yes" and on_yes())
         d.present(self)
-
 
 
 class App(Adw.Application):
@@ -519,25 +926,38 @@ class App(Adw.Application):
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
                                                   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         self.term_menu = Gio.Menu()
-        self.term_menu.append("Kopiraj", "app.copy")
-        self.term_menu.append("Zalijepi", "app.paste")
+        self.term_menu.append("Copy", "app.copy")
+        self.term_menu.append("Paste", "app.paste")
+        self.term_menu.append("Find", "app.search")
+        self.tab_menu = Gio.Menu()
+        self.tab_menu.append("Rename…", "tab.rename")
+        self.tab_menu.append("Pin", "tab.pin")
+        colors = Gio.Menu()
+        for key, label in COLORS:
+            colors.append(label, f"tab.color::{key}")
+        self.tab_menu.append_submenu("Color", colors)
+        self.tab_menu.append("Close", "tab.close")
 
         w = lambda: self.win  # noqa: E731
         cur = lambda: self.win.current  # noqa: E731
         actions = {
             "new-claude": (lambda: w().add_tab(), ["<Ctrl><Shift>t"]),
             "new-claude-in": (self.pick_folder, ["<Ctrl><Shift>o"]),
+            "new-worktree": (self.new_worktree, []),
+            "resume": (lambda: w().add_tab(args=["--resume"]), ["<Ctrl><Shift>r"]),
             "new-shell": (lambda: w().add_tab(kind="shell"), ["<Ctrl><Shift>n"]),
             "close-tab": (lambda: cur() and w().close_tab(cur()), ["<Ctrl><Shift>w"]),
             "grid": (lambda: w().set_grid(not w().grid_mode), ["<Ctrl><Shift>g"]),
             "sidebar": (lambda: w().split.set_show_sidebar(not w().split.get_show_sidebar()), ["F9"]),
             "next": (lambda: w().cycle(1), ["<Ctrl>Page_Down"]),
             "prev": (lambda: w().cycle(-1), ["<Ctrl>Page_Up"]),
+            "search": (lambda: (w().search_bar.set_search_mode(True), w().search.grab_focus()), ["<Ctrl><Shift>f"]),
             "copy": (lambda: cur() and cur().term.copy_clipboard_format(Vte.Format.TEXT), ["<Ctrl><Shift>c"]),
             "paste": (lambda: cur() and cur().term.paste_clipboard(), ["<Ctrl><Shift>v"]),
             "zoom-in": (lambda: self.zoom(1.1), ["<Ctrl>plus", "<Ctrl>equal"]),
             "zoom-out": (lambda: self.zoom(1 / 1.1), ["<Ctrl>minus"]),
             "zoom-reset": (lambda: self.zoom(0), ["<Ctrl>0"]),
+            "prefs": (self.show_prefs, ["<Ctrl>comma"]),
             "shortcuts": (self.show_shortcuts, ["<Ctrl>question"]),
             "about": (self.show_about, []),
             "quit": (lambda: w().close(), ["<Ctrl><Shift>q"]),
@@ -570,7 +990,9 @@ class App(Adw.Application):
             return False
         self.win = Window(self, self.state)
         for t in self.state.get("tabs", []):
-            self.win.add_tab(t.get("cwd"), t.get("kind", "claude"), t.get("session"), select=False)
+            self.win.add_tab(t.get("cwd"), t.get("kind", "claude"), select=False, session=t.get("session"),
+                             name=t.get("name", ""), color=t.get("color", "none"), pinned=t.get("pinned", False),
+                             in_grid=t.get("grid", True))
         if self.win.tabs:
             self.win.select(self.win.tabs[0])
         self.win.present()
@@ -582,7 +1004,7 @@ class App(Adw.Application):
         self.win.present()
 
     def do_open(self, files, n, hint):
-        # `claude-view mapa1 mapa2` otvara Claude tab u svakoj mapi.
+        # `claude-view dir1 dir2` opens a Claude tab in each folder.
         self.ensure_window()
         for f in files:
             p = f.get_path()
@@ -590,7 +1012,7 @@ class App(Adw.Application):
         self.win.present()
 
     def pick_folder(self):
-        d = Gtk.FileDialog(title="Otvori Claude u mapi")
+        d = Gtk.FileDialog(title="Open Claude in folder")
         if self.win.current:
             d.set_initial_folder(Gio.File.new_for_path(self.win.current.dir))
 
@@ -598,24 +1020,61 @@ class App(Adw.Application):
             try:
                 f = dlg.select_folder_finish(res)
             except GLib.Error:
-                return  # odustao
+                return  # cancelled
             self.win.add_tab(f.get_path())
         d.select_folder(self.win, None, done)
 
+    def new_worktree(self):
+        cur = self.win.current and (self.win.current.parent or self.win.current)
+        if not cur or not cur.branch:
+            self.win.toast("A worktree needs a git repo. Open it from a tab inside a git folder.")
+            return
+        self.win.add_tab(cur.dir, args=["--worktree"])  # claude -w creates the worktree and works inside it
+
     def zoom(self, factor):
         self.win.zoom = 1.0 if factor == 0 else min(3.0, max(0.5, self.win.zoom * factor))
-        for t in self.win.tabs:
+        for t in self.win.flat():
             t.term.set_font_scale(self.win.zoom)
         self.win.save()
 
+    def show_prefs(self):
+        w = self.win
+        font = Gtk.FontDialogButton(dialog=Gtk.FontDialog(title="Terminal font", filter=Gtk.CustomFilter.new(is_mono)),
+                                    font_desc=w.font, use_size=True, valign=Gtk.Align.CENTER)
+        font.connect("notify::font-desc", lambda b, _: w.set_font(b.get_font_desc()))
+        font_row = Adw.ActionRow(title="Font and size", subtitle="A Nerd Font also shows icons")
+        font_row.add_suffix(font)
+        theme = Adw.ComboRow(title="Theme", model=Gtk.StringList.new([t[1] for t in THEMES]),
+                             selected=[t[0] for t in THEMES].index(w.theme))
+        theme.connect("notify::selected", lambda r, _: w.set_theme(THEMES[r.get_selected()][0]))
+        sound = Adw.SwitchRow(title="Notification sound", subtitle="When Claude asks, needs permission or finishes",
+                              active=self.sound_on())
+        sound.connect("notify::active", lambda r, _: self.lookup_action("sound").change_state(GLib.Variant("b", r.get_active())))
+        split = Adw.SwitchRow(title="Agents next to the main tab", active=w.agents_split,
+                              subtitle="When Claude starts subagents, show them to the right of the main terminal")
+        split.connect("notify::active", lambda r, _: (setattr(w, "agents_split", r.get_active()), w.relayout(), w.save()))
+        look = Adw.PreferencesGroup(title="Appearance")
+        look.add(font_row)
+        look.add(theme)
+        look.add(split)
+        notif = Adw.PreferencesGroup(title="Notifications")
+        notif.add(sound)
+        page = Adw.PreferencesPage()
+        page.add(look)
+        page.add(notif)
+        d = Adw.PreferencesDialog(title="Preferences")
+        d.add(page)
+        d.present(w)
+
     def show_shortcuts(self):
-        rows = [("Novi Claude tab (ista mapa)", "<Ctrl><Shift>t"), ("Claude u odabranoj mapi", "<Ctrl><Shift>o"),
-                ("Običan terminal", "<Ctrl><Shift>n"), ("Zatvori tab", "<Ctrl><Shift>w"),
-                ("Grid / tabovi", "<Ctrl><Shift>g"), ("Bočna traka", "F9"),
-                ("Sljedeći / prethodni tab", "<Ctrl>Page_Down <Ctrl>Page_Up"), ("Skoči na tab 1–9", "<Alt>1...9"),
-                ("Kopiraj / zalijepi", "<Ctrl><Shift>c <Ctrl><Shift>v"), ("Novi red u Claude poruci", "<Shift>Return"),
-                ("Zoom", "<Ctrl>plus <Ctrl>minus <Ctrl>0")]
-        group = Gtk.ShortcutsGroup(title="Ctrl + klik otvara link")
+        rows = [("New Claude tab (same folder)", "<Ctrl><Shift>t"), ("Claude in chosen folder", "<Ctrl><Shift>o"),
+                ("Resume a conversation", "<Ctrl><Shift>r"), ("Plain terminal", "<Ctrl><Shift>n"),
+                ("Close tab", "<Ctrl><Shift>w"), ("Grid / tabs", "<Ctrl><Shift>g"), ("Sidebar", "F9"),
+                ("Next / previous tab", "<Ctrl>Page_Down <Ctrl>Page_Up"), ("Jump to tab 1–9", "<Alt>1...9"),
+                ("Find in terminal", "<Ctrl><Shift>f"), ("Copy / paste", "<Ctrl><Shift>c <Ctrl><Shift>v"),
+                ("Newline in a Claude message", "<Shift>Return"), ("Zoom", "<Ctrl>plus <Ctrl>minus <Ctrl>0"),
+                ("Preferences", "<Ctrl>comma")]
+        group = Gtk.ShortcutsGroup(title="Ctrl+click opens a link. Right-click a tab for options. Drag a tab to move it.")
         for title, acc in rows:
             group.add_shortcut(Gtk.ShortcutsShortcut(title=title, accelerator=acc))
         section = Gtk.ShortcutsSection()
@@ -626,7 +1085,7 @@ class App(Adw.Application):
 
     def show_about(self):
         Adw.AboutDialog(application_name="Claude View", application_icon=APP_ID, version=VERSION,
-                        comments="Claude Code u terminalu, s tabovima sa strane, grid prikazom i obavijestima.",
+                        comments="A Linux terminal for Claude Code with vertical tabs, a grid view, live subagent panes and notifications.",
                         website="https://github.com/FMikan/Claude-view").present(self.win)
 
 

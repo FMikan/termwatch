@@ -1,65 +1,154 @@
 # Claude View
 
-Linux aplikacija za rad s Claude Code-om. Svaki tab je prava `claude` sesija u terminalu, prijavljena tvojim Claude računom (Pro/Max/Team). Tabovi stoje okomito sa strane, ili ih sve otvoriš na jednom ekranu (grid).
+**A Linux desktop terminal for [Claude Code](https://github.com/anthropics/claude-code), built for running several sessions at once.**
 
-## Što radi
+Vertical tabs, a grid view, live panes for subagents, and a desktop notification the moment Claude needs you.
 
-- **Okomiti tabovi** sa strane. Naslov taba je tema razgovora koju Claude sam postavi, a ispod piše mapa.
-- **Grid**: svi tabovi odjednom na ekranu (`Ctrl+Shift+G`). Klikneš pločicu i tipkaš u nju.
-- **Obavijesti** kad Claude:
-  - postavi pitanje (prikaže i samo pitanje),
-  - traži dopuštenje za alat,
-  - završi i čeka tebe.
+[![Release](https://img.shields.io/github/v/release/FMikan/Claude-view)](https://github.com/FMikan/Claude-view/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+![Linux](https://img.shields.io/badge/platform-Linux-informational)
+![GTK 4](https://img.shields.io/badge/GTK-4%20%2B%20libadwaita-4a86cf)
 
-  Dobiješ desktop obavijest sa zvukom, a tab dobije narančastu točku. Klik na obavijest otvara taj tab. Dok gledaš taj tab, ne dolazi ništa. "Ne ometaj" u GNOME-u gasi i zvuk.
-- **Spinner** na tabu dok Claude radi.
-- **Tabovi se vraćaju** nakon zatvaranja aplikacije, s istim razgovorom (`claude --resume`).
-- **Običan terminal** kao tab (strelica pored `+`), za git, npm i slično.
-- Povuci datoteku ili sliku u terminal i zalijepi se njena putanja. `Shift+Enter` daje novi red u poruci. `Ctrl+klik` otvara link.
-- Upozorenje prije zatvaranja ako Claude još radi.
+![Claude View: a Claude Code session with two subagents working in live panes next to it](docs/screenshot.png)
 
-## Instalacija (Ubuntu 24.04+ / Debian)
+## Why
 
-Skini `.deb` s [Releases](https://github.com/FMikan/Claude-view/releases) i instaliraj:
+Claude Code works best with several sessions running in parallel: one refactoring, one writing tests, one exploring a bug in its own worktree. In a regular terminal you keep cycling through tabs to find the one that is waiting for an answer.
+
+Claude View keeps every session in a sidebar, shows which one is working and which one is waiting, opens a live pane for every subagent, and pings you when a session needs you.
+
+## Features
+
+**Sessions**
+- Every tab runs the real `claude` CLI, signed in with your own Claude account. Nothing is proxied or re-implemented.
+- The sidebar shows each conversation's topic, folder and git branch (`main*` means uncommitted changes).
+- Tabs and their conversations come back after a restart (`claude --resume`).
+- Start a session in a fresh **git worktree** (`claude -w`), so parallel sessions never touch the same files.
+- Resume any past conversation from Claude's own picker.
+- Plain shell tabs for git, builds and dev servers.
+- Rename, pin, color and drag tabs to reorder them.
+
+**Live subagent panes**
+- When Claude starts subagents, each one gets its own pane next to the main session.
+- Each pane streams what that agent does: tool calls, commands, results and text.
+- In the sidebar, agents sit under their parent tab with a spinner, then a checkmark when they finish.
+
+**Notifications**
+- A desktop notification when Claude asks a question (the question is in the notification), needs permission, or finishes. "Finished" waits for background agents.
+- An orange dot on the tab, and a count badge on the dock icon (Ubuntu Dock, Dash to Dock, Plank).
+- Clicking the notification jumps to the tab.
+- Stays quiet while you are looking at that tab, and respects GNOME's Do Not Disturb.
+
+**Grid**
+- `Ctrl+Shift+G` puts your sessions side by side. Tick which tabs to include.
+
+**A proper terminal**
+- Built on VTE, the engine behind GNOME Terminal.
+- Nerd Font by default.
+- Search with `Ctrl+Shift+F`.
+- `Shift+Enter` for newlines.
+- Drop a file or image to paste its path.
+- `Ctrl+click` opens links.
+- Light, dark or system theme.
+
+## Install
+
+### Ubuntu 24.04+, Debian 13+, Linux Mint 22+, Pop!_OS 24.04+
+
+Download the `.deb` from [Releases](https://github.com/FMikan/Claude-view/releases) and install it:
 
 ```sh
 sudo apt install ./claude-view_*_all.deb
 ```
 
-Treba ti i Claude Code CLI, ako ga još nemaš:
+### Fedora
+
+```sh
+sudo dnf install python3-gobject gtk4 libadwaita vte291-gtk4
+git clone https://github.com/FMikan/Claude-view && cd Claude-view && ./claude-view
+```
+
+### Arch
+
+```sh
+sudo pacman -S python-gobject gtk4 libadwaita vte4
+git clone https://github.com/FMikan/Claude-view && cd Claude-view && ./claude-view
+```
+
+### Claude Code
+
+You also need the Claude Code CLI:
 
 ```sh
 curl -fsSL https://claude.ai/install.sh | bash
 ```
 
-Pri prvom pokretanju Claude u tabu traži prijavu (`/login`) preko preglednika, tvojim Claude računom.
+The first time you open a tab, run `/login` in it and sign in with your Claude account in the browser.
 
-Iz izvornog koda: `./build-deb.sh` napravi `dist/claude-view_<verzija>_all.deb`.
+**Requirements:** Python 3.10+, GTK 4.14+, libadwaita 1.5+, VTE 0.76+ (GTK 4 build).
 
-**Fedora**: `sudo dnf install python3-gobject gtk4 libadwaita vte291-gtk4`, zatim pokreni `./claude-view`.
-**Arch**: `sudo pacman -S python-gobject gtk4 libadwaita vte4`, zatim pokreni `./claude-view`.
+## Usage
 
-## Prečaci
-
-| | |
+| Action | Shortcut |
 |---|---|
-| Novi Claude tab (u istoj mapi) | `Ctrl+Shift+T` |
-| Claude u odabranoj mapi | `Ctrl+Shift+O` |
-| Običan terminal | `Ctrl+Shift+N` |
-| Zatvori tab | `Ctrl+Shift+W` |
-| Grid / tabovi | `Ctrl+Shift+G` |
-| Bočna traka | `F9` |
-| Sljedeći / prethodni tab | `Ctrl+PgDn` / `Ctrl+PgUp` |
-| Tab 1–9 | `Alt+1` … `Alt+9` |
-| Kopiraj / zalijepi | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
+| New Claude tab in the same folder | `Ctrl+Shift+T` |
+| Claude in another folder | `Ctrl+Shift+O` |
+| Resume a conversation | `Ctrl+Shift+R` |
+| Plain terminal | `Ctrl+Shift+N` |
+| Close tab | `Ctrl+Shift+W` |
+| Grid / tabs | `Ctrl+Shift+G` |
+| Sidebar | `F9` |
+| Next / previous tab | `Ctrl+PgDn` / `Ctrl+PgUp` |
+| Jump to tab 1–9 | `Alt+1` … `Alt+9` |
+| Find in terminal | `Ctrl+Shift+F` |
+| Copy / paste | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
 | Zoom | `Ctrl++` / `Ctrl+-` / `Ctrl+0` |
+| Preferences | `Ctrl+,` |
 
-`Ctrl+V` ide ravno Claudeu, tako da i dalje lijepi slike iz međuspremnika.
+- Right-click a tab to rename, pin or color it, and drag it to reorder.
+- The arrow next to `+` opens a new session in a folder, in a new git worktree, from a past conversation, or as a plain shell.
+- `Ctrl+V` goes straight to Claude, so pasting images from the clipboard still works.
+- `claude-view ~/project-a ~/project-b` opens a Claude tab in each folder.
 
-Iz terminala: `claude-view ~/projekt1 ~/projekt2` otvara Claude tab u svakoj mapi.
+## How it works
 
-## Kako rade obavijesti
+Claude View is a single Python file on top of GTK 4, libadwaita and VTE.
 
-Aplikacija pokreće `claude --settings '<hookovi>'`. Hookovi (`UserPromptSubmit`, `Stop`, `Notification`, `PreToolUse` za `AskUserQuestion`) pozovu `claude-view --hook`, a on preko D-Busa javi otvorenoj aplikaciji koji tab treba pažnju. Tvoj `~/.claude/settings.json` se ne mijenja.
+```
+claude (in a tab) ──hook──▶ claude-view --hook ──D-Bus──▶ Claude View ──▶ tab status, notification, agent pane
+```
 
-Stanje (tabovi, grid, zoom, zvuk) je u `~/.config/claude-view/state.json`.
+- Each Claude tab is started as `claude --settings '<hooks>'`.
+- The hooks call `claude-view --hook`, which forwards the event over D-Bus to the running app:
+  - `UserPromptSubmit`, `Stop`, `Notification` and `PreToolUse` for `AskUserQuestion` drive the tab status and notifications.
+  - `SessionStart` tracks the session folder.
+  - `SubagentStart` and `SubagentStop` open and close agent panes.
+- Agent panes follow the transcript that Claude Code writes for every subagent (`~/.claude/projects/…/subagents/agent-<id>.jsonl`).
+- Your `~/.claude/settings.json` is never modified.
+
+State (tabs, grid, font, theme, sound) lives in `~/.config/claude-view/state.json`.
+
+## Development
+
+```sh
+./claude-view            # run from source
+python3 smoke_test.py    # walks through tabs, grid, hooks, agent panes and state (needs a desktop session)
+./build-deb.sh           # builds dist/claude-view_<version>_all.deb
+```
+
+Pushing a `v*` tag builds the `.deb` and publishes a GitHub release.
+
+## Roadmap
+
+- Flatpak and AppImage packages
+- Per-tab presets (model, permission mode, environment)
+- A quick switcher for many sessions
+- Translations
+
+Ideas, issues and pull requests are welcome.
+
+## License
+
+[MIT](LICENSE)
+
+Claude View is an independent project. It is not affiliated with or endorsed by Anthropic. Claude and Claude Code are trademarks of Anthropic.

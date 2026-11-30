@@ -1,5 +1,5 @@
 #!/bin/sh
-# Gradi dist/claude-view_<verzija>_all.deb
+# Builds dist/claude-view_<version>_all.deb
 set -e
 cd "$(dirname "$0")"
 ID=io.github.fmikan.ClaudeView
@@ -19,10 +19,12 @@ Recommends: gnome-session-canberra
 Section: devel
 Priority: optional
 Homepage: https://github.com/FMikan/Claude-view
-Description: Claude Code u terminalu s tabovima sa strane i obavijestima
- Svaki tab je Claude Code sesija (ili običan terminal). Tabovi su vertikalno
- sa strane ili svi na jednom ekranu (grid). Kad Claude postavi pitanje, traži
- dopuštenje ili završi, dobiješ obavijest. Tabovi se vraćaju nakon restarta.
- Treba instaliran Claude Code CLI (claude), prijava ide preko tvog Claude računa.
+Description: Linux terminal for Claude Code with tabs, grid and notifications
+ Every tab is a real Claude Code session (or a plain shell). Tabs sit in a
+ vertical sidebar or all on one screen in a grid. Subagents get live panes
+ next to the main session. You get a desktop notification when Claude asks a
+ question, needs permission or finishes. Tabs and conversations are restored
+ after a restart. Requires the Claude Code CLI (claude); you sign in with your
+ own Claude account.
 CTL
 dpkg-deb --build --root-owner-group "$D" "dist/claude-view_${V}_all.deb"
