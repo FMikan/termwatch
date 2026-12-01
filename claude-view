@@ -240,7 +240,7 @@ class Tab:
     _ids = 0
 
     def __init__(self, win, cwd, kind, session=None, args=(), name="", color="none", pinned=False, in_grid=True,
-                 parent=None, agent=None):
+                 parent=None, agent=None, lazy=False):
         Tab._ids += 1
         self.id = str(Tab._ids)
         self.win, self.cwd, self.kind, self.session, self.args = win, cwd, kind, session, list(args)
@@ -248,6 +248,7 @@ class Tab:
         # attn: "" | "ask" (Claude is blocked on you) | "done" (finished, your turn)
         self.pid, self.title, self.busy, self.attn, self.last_sound = None, "", False, "", 0.0
         self.branch, self.dirty, self.git_running = "", False, False
+        self.spawned = False
         self.parent, self.agents, self.agent, self.done, self.menu = parent, [], agent, False, None
         self.done_at, self.dead = 0.0, False
 
@@ -352,10 +353,17 @@ class Tab:
         self.row.add_controller(dst)
 
         self.refresh()
-        self.spawn()
+        if not lazy:
+            self.spawn()
         self.refresh_git()
 
+    def wake(self):
+        """Restored tabs start when first shown, so twenty tabs don't start twenty claudes at once."""
+        if not self.spawned and not self.agent:
+            self.spawn()
+
     def spawn(self):
+        self.spawned = True
         claude = shutil.which("claude")  # looked up each time, so installing it works without a restart
         if self.kind == "claude" and claude:
             argv = [claude, "--settings", HOOKS] + (["--resume", self.session] if self.session else self.args)
@@ -633,7 +641,13 @@ class Tab:
 
 class Window(Adw.ApplicationWindow):
     def __init__(self, app, state):
-        super().__init__(application=app, default_width=1280, default_height=800, title="Claude View")
+        size = state.get("size")
+        if not (isinstance(size, list) and len(size) == 2 and all(isinstance(x, int) and 300 <= x <= 20000 for x in size)):
+            size = (1280, 800)
+        super().__init__(application=app, default_width=size[0], default_height=size[1], title="Claude View")
+        if state.get("maximized") is True:
+            self.maximize()
+        self.selected = state.get("selected") if isinstance(state.get("selected"), int) else 0
         self.app, self.tabs, self.current, self.quitting, self.badge, self.shown = app, [], None, False, 0, 0
         zoom, tabs = state.get("zoom"), state.get("tabs")
         self.zoom = zoom if isinstance(zoom, (int, float)) and 0.5 <= zoom <= 3 else 1.0
@@ -741,8 +755,9 @@ class Window(Adw.ApplicationWindow):
 
     def restore(self):
         tabs, self.offer = self.offer, []
-        for t in tabs:
-            self.add_tab(t.get("cwd"), t.get("kind", "claude"), select=False,
+        sel = self.selected if 0 <= self.selected < len(tabs) else 0
+        for i, t in enumerate(tabs):
+            self.add_tab(t.get("cwd"), t.get("kind", "claude"), select=i == sel, lazy=True,
                          session=str(t["session"]) if t.get("session") else None, name=str(t.get("name") or ""),
                          color=t.get("color") if t.get("color") in dict(COLORS) else "none",
                          pinned=t.get("pinned") is True, in_grid=t.get("grid") is not False)
@@ -758,9 +773,9 @@ class Window(Adw.ApplicationWindow):
         self.tabs.append(tab)
         self.listbox.append(tab.row)
         self.grid.attach(tab.box, 0, 0, 1, 1)
-        if select or not self.current:
+        if select:
             self.select(tab)
-        else:
+        elif self.current:
             self.relayout()
         self.save()
         return tab
@@ -800,8 +815,14 @@ class Window(Adw.ApplicationWindow):
             return
 
         def go():
+            again = dict(cwd=tab.dir, kind=tab.kind, session=tab.session, name=tab.name, color=tab.color,
+                         pinned=tab.pinned, in_grid=tab.in_grid)
             tab.kill()
             self.remove_tab(tab)
+            if self.tabs:
+                toast = Adw.Toast(title=f"Closed {tab.label}", button_label="Reopen", use_markup=False)
+                toast.connect("button-clicked", lambda *_: self.add_tab(**again))
+                self.toasts.add_toast(toast)
         if tab.busy:
             self.confirm("Claude is still working in this tab", "Closing it interrupts what it is doing.", go)
         elif tab.pinned:
@@ -885,6 +906,8 @@ class Window(Adw.ApplicationWindow):
             shown, cells = [cur], [(0, 0, 1, 1)]
         multi = len(shown) > 1
         lm = self.grid.get_layout_manager()
+        for t in shown:
+            t.wake()
         for t in flat:
             t.box.set_visible(t in shown)
             (t.box.add_css_class if t is cur else t.box.remove_css_class)("current")
@@ -953,7 +976,7 @@ class Window(Adw.ApplicationWindow):
         return not self.quitting
 
     def toast(self, text):
-        self.toasts.add_toast(Adw.Toast(title=text))
+        self.toasts.add_toast(Adw.Toast(title=text, use_markup=False))
 
     # --- search ---
     def find(self, older):
@@ -1090,8 +1113,11 @@ class Window(Adw.ApplicationWindow):
     def save(self):
         if self.quitting:
             return
+        root = self.current and (self.current.parent or self.current)
         data = {"zoom": self.zoom, "grid": self.grid_mode, "sound": self.app.sound_on(),
                 "font": self.font_str, "theme": self.theme, "agents_split": self.agents_split,
+                "size": list(self.get_default_size()), "maximized": self.is_maximized(),
+                "selected": self.tabs.index(root) if root in self.tabs else self.selected,
                 "tabs": [{"cwd": t.dir, "kind": t.kind, "session": t.session, "name": t.name,
                           "color": t.color, "pinned": t.pinned, "grid": t.in_grid} for t in self.tabs]
                 or self.offer}  # quitting from the start page keeps the tabs it offered
