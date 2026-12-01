@@ -95,6 +95,9 @@ def statusline():
             return
 
 
+if len(sys.argv) > 1 and sys.argv[1] == "--version":
+    print(f"claude-view {VERSION}")
+    sys.exit(0)
 if len(sys.argv) > 1 and sys.argv[1] == "--hook":
     hook()
     sys.exit(0)
