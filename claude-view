@@ -1420,8 +1420,9 @@ class Window(Adw.ApplicationWindow):
             for opt, choices, row in zip(("--model", "--permission-mode", "--effort"), (MODELS, MODES, EFFORTS), combos):
                 if choices[row.get_selected()][0]:
                     flags += [opt, choices[row.get_selected()][0]]
-            slug = re.sub(r"[^a-z0-9]+", "-", (label or msg[:40] or "session").lower()).strip("-")[:40] or "session"
-            slug += time.strftime("-%m%d-%H%M")
+            words = re.sub(r"[^a-z0-9]+", " ", (label or msg or "session").lower()).split()
+            slug = "-".join(words[:4])[:28].strip("-") or "session"  # short: it names the folder and the branch
+            slug += time.strftime("-%H%M")
             d.close()
             for i in range(n):
                 # A named worktree, or claude would take the first message as the worktree's name.
