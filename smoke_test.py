@@ -16,6 +16,7 @@ with open(os.path.join(fake, "claude"), "w") as f:
     f.write('#!/bin/sh\necho "No conversation found with session ID: gone"\nexit 1\n')
 os.chmod(os.path.join(fake, "claude"), 0o755)
 os.environ["PATH"] = fake + ":" + os.environ["PATH"]
+os.environ["SHELL"] = "/bin/sh"  # not your shell: a prompt that redraws itself on resize garbles what the test types in
 cfg = tempfile.mkdtemp()
 os.environ["XDG_CONFIG_HOME"] = cfg  # before GLib is imported, so the real config is untouched
 os.makedirs(os.path.join(cfg, "claude-view"))  # saved by Claude View, as before the rename: Termwatch must pick it up
@@ -35,18 +36,18 @@ result = {}
 
 def term_text(term, needle):
     """VTE processes fed output with a short delay; wait up to 2 s for the needle to show up."""
-    end = time.monotonic() + 2
-    while needle not in term.get_text_format(cv.Vte.Format.TEXT) and time.monotonic() < end:
-        GLib.MainContext.default().iteration(False)
-        time.sleep(0.01)
+    wait(lambda: needle in term.get_text_format(cv.Vte.Format.TEXT), 2)
     return term.get_text_format(cv.Vte.Format.TEXT)
 
 
 def wait(cond, secs=3):
+    """Run the main loop the way the app does, blocking until something is due. (Polling it between sleeps
+    finds a frame due every time while a spinner turns, and the terminals not shown never get their turn.)"""
     end = time.monotonic() + secs
+    tick = GLib.timeout_add(10, lambda: True, priority=GLib.PRIORITY_LOW)  # wakes the loop to check the time
     while not cond() and time.monotonic() < end:
-        GLib.MainContext.default().iteration(False)
-        time.sleep(0.01)
+        GLib.MainContext.default().iteration(True)
+    GLib.source_remove(tick)
     return cond()
 
 
@@ -69,6 +70,19 @@ def check():
     w.set_grid(True)
     b.grid_check.set_active(False)
     assert w.shown == 2, w.shown  # b is excluded from the grid
+    p = w.tiles.get_child()  # drag the gap between tiles to resize them
+    assert isinstance(p, cv.Gtk.Paned) and wait(lambda: p.props.position_set)
+    assert abs(p.get_position() - p.get_width() / 2) < 10, (p.get_position(), p.get_width())  # equal halves
+    p.set_position(150)
+    w.select(a)
+    assert w.tiles.get_child() is p and p.get_position() == 150  # clicking another tile keeps your sizes
+    b.grid_check.set_active(True)
+    w.move_tab(a.id, b)  # a's title dragged onto b
+    top = w.tiles.get_child().get_start_child()  # 3 tiles: c a on top, b below
+    assert w.tabs == [c, a, b] and top.get_start_child() is c.box and top.get_end_child() is a.box
+    assert w.get_focus() is a.term  # moving the terminal into a new pane keeps you typing in it
+    w.move_tab(a.id, b)
+    b.grid_check.set_active(False)
 
     w.select(c)
     w.on_hook({"tab": a.id, "event": "UserPromptSubmit", "session": "s1"})

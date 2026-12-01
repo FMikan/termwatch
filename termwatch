@@ -168,6 +168,7 @@ PALETTES = {  # fg, bg, 16 ANSI colors
 
 CSS = """
 vte-terminal { padding: 6px 10px; }
+.tiles paned > separator { min-width: 6px; min-height: 6px; background: none; }
 .tiles.grid .tile { border: 1px solid alpha(@window_fg_color, .14); border-radius: 10px; }
 .tiles.grid .tile.current { border-color: @accent_bg_color; }
 .tiles.grid .tile.attn { border-color: @warning_color; }
@@ -275,6 +276,35 @@ def unhook(w):
     while c:
         unhook(c)
         c = c.get_next_sibling()
+
+
+def detach(w):
+    """Take w out of whichever container holds it, so it can be put somewhere else."""
+    p = w.get_parent()
+    if isinstance(p, Gtk.Paned):
+        (p.set_start_child if p.get_start_child() == w else p.set_end_child)(None)
+    elif isinstance(p, Adw.Bin):
+        p.set_child(None)
+    elif p:
+        p.remove(w)
+
+
+def panes(widgets, orient, first=None):
+    """Widgets side by side (or stacked) with a handle between each two: drag a handle to resize.
+    They start equal (or the first one at `first` of the space); later resizes keep the proportions."""
+    if len(widgets) == 1:
+        return widgets[0]
+    frac = first or 1 / len(widgets)
+
+    def even(p, _):  # the size is only known once laid out
+        size = p.get_width() if orient == Gtk.Orientation.HORIZONTAL else p.get_height()
+        if size:
+            p.set_position(round(size * frac))
+        return not size
+    p = Gtk.Paned(orientation=orient, start_child=widgets[0], end_child=panes(widgets[1:], orient),
+                  shrink_start_child=False, shrink_end_child=False, wide_handle=True)
+    p.add_tick_callback(even)
+    return p
 
 
 def tool_summary(inp):
@@ -403,14 +433,17 @@ class Tab:
         rclick.connect("pressed", self.on_row_menu)
         rbox.add_controller(rclick)
 
-        # Drag a tab onto another tab to move it.
-        src = Gtk.DragSource(actions=Gdk.DragAction.MOVE)
-        src.connect("prepare", lambda *_: Gdk.ContentProvider.new_for_value(GObject.Value(GObject.TYPE_STRING, self.id)))
-        self.row.add_controller(src)
-        dst = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
-        # Only rows from this app; plain text dragged in from a browser must not move tabs.
-        dst.connect("drop", lambda d, v, *a: bool(d.get_current_drop().get_drag()) and (win.move_tab(v, self) or True))
-        self.row.add_controller(dst)
+        # Drag a tab onto another tab to move it: its row in the sidebar, or its title in the grid.
+        for handle, target in ((self.row, self.row), (self.tile_head, self.box)):
+            src = Gtk.DragSource(actions=Gdk.DragAction.MOVE)
+            src.connect("prepare", lambda *_: Gdk.ContentProvider.new_for_value(
+                GObject.Value(GObject.TYPE_STRING, self.id)))
+            handle.add_controller(src)
+            dst = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
+            # Only tabs from this app; plain text dragged in from a browser must not move tabs.
+            dst.connect("drop", lambda d, v, *a: bool(d.get_current_drop().get_drag())
+                        and (win.move_tab(v, self) or True))
+            target.add_controller(dst)
 
         self.refresh()
         if not lazy:
@@ -858,10 +891,14 @@ class Window(Adw.ApplicationWindow):
         self.search_bar.connect_entry(self.search)
         self.search_bar.connect("notify::search-mode-enabled", self.on_search_mode)
 
-        self.grid = Gtk.Grid(row_homogeneous=True, column_homogeneous=True, css_classes=["tiles"])
-        self.stack = Gtk.Stack()  # the start page until the first tab opens
+        self.tiles = Adw.Bin(css_classes=["tiles"])  # the shown tiles, in panes you can resize
+        self.park = Gtk.Box()  # tiles not shown right now
+        self.layout = None
+        # The start page until the first tab opens. Sized by the page shown, not by the parked tiles.
+        self.stack = Gtk.Stack(hhomogeneous=False, vhomogeneous=False)
         self.stack.add_named(self.start_page(), "start")
-        self.stack.add_named(self.grid, "tabs")
+        self.stack.add_named(self.tiles, "tabs")
+        self.stack.add_named(self.park, "park")
         content = Adw.ToolbarView(content=self.stack)
         content.add_top_bar(head)
         content.add_top_bar(self.search_bar)
@@ -926,7 +963,7 @@ class Window(Adw.ApplicationWindow):
         tab = Tab(self, cwd, kind, **opts)
         self.tabs.append(tab)
         self.listbox.append(tab.row)
-        self.grid.attach(tab.box, 0, 0, 1, 1)
+        self.park.append(tab.box)
         if select:
             self.select(tab)
         elif self.current:
@@ -942,7 +979,7 @@ class Window(Adw.ApplicationWindow):
         ag = Tab(self, parent.cwd, "agent", parent=parent, agent=agent, color=parent.color, in_grid=False)
         parent.agents.append(ag)
         self.listbox.append(ag.row)
-        self.grid.attach(ag.box, 0, 0, 1, 1)
+        self.park.append(ag.box)
         self.relayout()
 
     def tab_by_id(self, tab_id):
@@ -992,7 +1029,7 @@ class Window(Adw.ApplicationWindow):
         if tab.menu:
             tab.menu.unparent()
         self.listbox.remove(tab.row)
-        self.grid.remove(tab.box)
+        detach(tab.box)
         # The callbacks point back at the Tab, a cycle through C that Python never collects: drop them.
         tab.row.insert_action_group("tab", None)
         for w in (tab.box, tab.row):
@@ -1053,9 +1090,6 @@ class Window(Adw.ApplicationWindow):
         root = cur.parent or cur
         if self.grid_mode:
             shown = [t for t in flat if t.in_grid or t is cur]
-            cols = max(1, math.ceil(math.sqrt(len(shown))))
-            # (column, row, width, height); the last tile fills its row
-            cells = [(i % cols, i // cols, cols - i % cols if i == len(shown) - 1 else 1, 1) for i in range(len(shown))]
         elif root.agents and self.agents_split:
             # Main tab on the left (2/3), up to 3 agents stacked on the right: running ones, then the newest.
             ags = [a for a in root.agents if a.busy][-3:]
@@ -1064,30 +1098,38 @@ class Window(Adw.ApplicationWindow):
                 ags[-1] = cur
             ags.sort(key=root.agents.index)
             shown = [root, *ags]
-            cells = [(0, 0, 2, len(ags))] + [(2, i, 1, 1) for i in range(len(ags))]
         else:
-            shown, cells = [cur], [(0, 0, 1, 1)]
+            shown = [cur]
         multi = len(shown) > 1
-        lm = self.grid.get_layout_manager()
         for t in shown:
             t.wake()
+        if (self.grid_mode, shown) != self.layout:  # rebuilt only when other tiles show, so your sizes stay
+            self.layout = (self.grid_mode, shown)
+            focus = self.get_focus()
+            for t in flat:
+                detach(t.box)
+                if t not in shown:
+                    self.park.append(t.box)
+            H, V = Gtk.Orientation.HORIZONTAL, Gtk.Orientation.VERTICAL
+            if self.grid_mode:
+                cols = max(1, math.ceil(math.sqrt(len(shown))))
+                tree = panes([panes([t.box for t in shown[i:i + cols]], H) for i in range(0, len(shown), cols)], V)
+            elif multi:
+                tree = panes([root.box, panes([a.box for a in shown[1:]], V)], H, 2 / 3)
+            else:
+                tree = cur.box
+            self.tiles.set_child(tree)
+            # ponytail: sizes reset when other tiles show and on restart; save positions in state.json if missed
+            if focus and focus.get_mapped():
+                focus.grab_focus()  # moving a terminal into a new pane drops its keyboard focus
         for t in flat:
-            t.box.set_visible(t in shown)
             (t.box.add_css_class if t is cur else t.box.remove_css_class)("current")
             t.tile_head.set_visible(multi)
             t.grid_check.set_visible(self.grid_mode)
-        for t, (c, r, w, h) in zip(shown, cells):
-            lc = lm.get_layout_child(t.box)
-            lc.set_column(c)
-            lc.set_row(r)
-            lc.set_column_span(w)
-            lc.set_row_span(h)
         sp = 6 if multi else 0
-        self.grid.set_row_spacing(sp)
-        self.grid.set_column_spacing(sp)
         for m in ("top", "bottom", "start", "end"):
-            getattr(self.grid, f"set_margin_{m}")(sp)
-        (self.grid.add_css_class if multi else self.grid.remove_css_class)("grid")
+            getattr(self.tiles, f"set_margin_{m}")(sp)
+        (self.tiles.add_css_class if multi else self.tiles.remove_css_class)("grid")
         self.shown = len(shown)
         self.update_title()
 
