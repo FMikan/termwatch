@@ -13,8 +13,8 @@ body:
     id: versions
     attributes:
       label: Versions
-      description: Output of `claude-view --version` and `claude --version`
-      placeholder: "claude-view 0.4.0, Claude Code 2.1.333"
+      description: Output of `termwatch --version` and `claude --version`
+      placeholder: "termwatch 0.5.0, Claude Code 2.1.333"
     validations:
       required: true
   - type: input
@@ -28,5 +28,5 @@ body:
     id: log
     attributes:
       label: Terminal output
-      description: Start `claude-view` from a terminal and paste anything it prints.
+      description: Start `termwatch` from a terminal and paste anything it prints.
       render: text

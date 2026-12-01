@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Smoke test: starts Claude View with 3 shell tabs and a throwaway config, then walks through the features.
+"""Smoke test: starts Termwatch with 3 shell tabs and a throwaway config, then walks through the features.
 Needs a graphical session. Run: python3 smoke_test.py"""
 import json
 import os
@@ -18,12 +18,12 @@ os.chmod(os.path.join(fake, "claude"), 0o755)
 os.environ["PATH"] = fake + ":" + os.environ["PATH"]
 cfg = tempfile.mkdtemp()
 os.environ["XDG_CONFIG_HOME"] = cfg  # before GLib is imported, so the real config is untouched
-os.makedirs(os.path.join(cfg, "claude-view"))
+os.makedirs(os.path.join(cfg, "claude-view"))  # saved by Claude View, as before the rename: Termwatch must pick it up
 with open(os.path.join(cfg, "claude-view", "state.json"), "w") as f:
     json.dump({"sound": False, "tabs": [{"cwd": ROOT, "kind": "shell"}, {"cwd": "/tmp", "kind": "shell"},
                                         {"cwd": os.path.expanduser("~"), "kind": "shell"}]}, f)
 
-loader = SourceFileLoader("cv", os.path.join(ROOT, "claude-view"))
+loader = SourceFileLoader("cv", os.path.join(ROOT, "termwatch"))
 cv = module_from_spec(spec_from_loader("cv", loader))
 loader.exec_module(cv)
 GLib, Pango = cv.GLib, cv.Pango
@@ -199,6 +199,7 @@ def check():
 
     a.flags = ["--effort", "high"]
     w.save()
+    assert cv.STATE.endswith("/termwatch/state.json")  # saved under the new name from now on
     with open(cv.STATE) as f:
         st = json.load(f)
     assert [t["pinned"] for t in st["tabs"]] == [True, False]

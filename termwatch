@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Claude View: a Linux terminal for Claude Code with vertical tabs, a grid view, live subagent panes and notifications."""
+"""Termwatch: run many Claude Code sessions on Linux, and always know which one needs you."""
 import glob
 import json
 import math
@@ -17,10 +17,11 @@ import gi
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib  # noqa: E402
 
-APP_ID = "io.github.fmikan.ClaudeView"
+APP_ID = "io.github.fmikan.Termwatch"
 VERSION = "0.4.0"
-CONFIG = os.path.join(GLib.get_user_config_dir(), "claude-view")
+CONFIG = os.path.join(GLib.get_user_config_dir(), "termwatch")
 STATE = os.path.join(CONFIG, "state.json")
+OLD_STATE = os.path.join(GLib.get_user_config_dir(), "claude-view", "state.json")  # before the rename to Termwatch
 
 
 def hook():
@@ -29,7 +30,7 @@ def hook():
         d = json.load(sys.stdin)
         q = (d.get("tool_input") or {}).get("questions") or [{}]
         msg = {
-            "tab": os.environ.get("CLAUDE_VIEW_TAB", ""),
+            "tab": os.environ.get("TERMWATCH_TAB", ""),
             "event": d.get("hook_event_name", ""),
             "kind": d.get("notification_type", ""),
             "text": q[0].get("question") or d.get("message") or d.get("last_assistant_message")
@@ -70,7 +71,7 @@ def statusline():
     try:
         d = json.loads(raw)
         ctx, rl = d.get("context_window") or {}, d.get("rate_limits") or {}
-        send({"tab": os.environ.get("CLAUDE_VIEW_TAB", ""), "event": "Status", "ctx": ctx.get("used_percentage"),
+        send({"tab": os.environ.get("TERMWATCH_TAB", ""), "event": "Status", "ctx": ctx.get("used_percentage"),
               "size": ctx.get("context_window_size"), "cost": (d.get("cost") or {}).get("total_cost_usd"),
               "limits": {k: rl[k] for k in ("five_hour", "seven_day") if isinstance(rl.get(k), dict)}})
     except Exception:
@@ -96,7 +97,7 @@ def statusline():
 
 
 if len(sys.argv) > 1 and sys.argv[1] == "--version":
-    print(f"claude-view {VERSION}")
+    print(f"termwatch {VERSION}")
     sys.exit(0)
 if len(sys.argv) > 1 and sys.argv[1] == "--hook":
     hook()
@@ -432,7 +433,7 @@ class Tab:
                                b"  curl -fsSL https://claude.ai/install.sh | bash\r\n\r\n")
             argv = [os.environ.get("SHELL") or "/bin/bash"]
         env = [f"{k}={v}" for k, v in os.environ.items()] + [
-            f"CLAUDE_VIEW_TAB={self.id}", "TERM=xterm-256color", "COLORTERM=truecolor"]
+            f"TERMWATCH_TAB={self.id}", "TERM=xterm-256color", "COLORTERM=truecolor"]
         cwd = self.cwd if os.path.isdir(self.cwd) else GLib.get_home_dir()
         self.started = time.monotonic()
         self.term.spawn_async(Vte.PtyFlags.DEFAULT, cwd, argv, env, GLib.SpawnFlags.DEFAULT,
@@ -790,7 +791,7 @@ class Window(Adw.ApplicationWindow):
         size = state.get("size")
         if not (isinstance(size, list) and len(size) == 2 and all(isinstance(x, int) and 300 <= x <= 20000 for x in size)):
             size = (1280, 800)
-        super().__init__(application=app, default_width=size[0], default_height=size[1], title="Claude View")
+        super().__init__(application=app, default_width=size[0], default_height=size[1], title="Termwatch")
         if state.get("maximized") is True:
             self.maximize()
         self.selected = state.get("selected") if isinstance(state.get("selected"), int) else 0
@@ -823,7 +824,7 @@ class Window(Adw.ApplicationWindow):
         side = Adw.ToolbarView(content=Gtk.ScrolledWindow(child=self.listbox, hscrollbar_policy=Gtk.PolicyType.NEVER))
         side.add_top_bar(side_head)
 
-        self.wtitle = Adw.WindowTitle(title="Claude View")
+        self.wtitle = Adw.WindowTitle(title="Termwatch")
         sidebar_btn = Gtk.ToggleButton(icon_name="sidebar-show-symbolic", tooltip_text="Sidebar (F9)")
         self.grid_btn = Gtk.ToggleButton(icon_name="view-grid-symbolic", active=self.grid_mode,
                                          tooltip_text="All tabs on one screen (Ctrl+Shift+G)")
@@ -901,7 +902,7 @@ class Window(Adw.ApplicationWindow):
                 row.connect("activated", lambda _, s=s: self.add_tab(s["cwd"], session=s["id"]))
                 group.add(row)
             box.append(group)
-        return Adw.StatusPage(icon_name=APP_ID, title="Claude View",
+        return Adw.StatusPage(icon_name=APP_ID, title="Termwatch",
                               description="Open a folder to start Claude in, or pick up where you left off.",
                               child=Adw.Clamp(maximum_size=560, child=box))
 
@@ -1445,7 +1446,7 @@ class Window(Adw.ApplicationWindow):
         props = {"count": GLib.Variant("x", n), "count-visible": GLib.Variant("b", n > 0),
                  "urgent": GLib.Variant("b", n > 0)}
         self.app.get_dbus_connection().emit_signal(
-            None, "/io/github/fmikan/ClaudeView/launcher", "com.canonical.Unity.LauncherEntry", "Update",
+            None, "/io/github/fmikan/Termwatch/launcher", "com.canonical.Unity.LauncherEntry", "Update",
             GLib.Variant("(sa{sv})", (f"application://{APP_ID}.desktop", props)))
 
     def focus_tab(self, tab_id):
@@ -1503,7 +1504,7 @@ class App(Adw.Application):
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_OPEN)
         self.win = None
         try:
-            with open(STATE) as f:
+            with open(STATE if os.path.exists(STATE) else OLD_STATE) as f:  # tabs from Claude View carry over
                 self.state = json.load(f)
         except (OSError, ValueError):
             self.state = {}
@@ -1607,7 +1608,7 @@ class App(Adw.Application):
         self.win.present()
 
     def do_open(self, files, n, hint):
-        # `claude-view dir1 dir2` opens a Claude tab in each folder, next to last time's tabs.
+        # `termwatch dir1 dir2` opens a Claude tab in each folder, next to last time's tabs.
         self.ensure_window()
         self.win.restore()  # no-op once tabs are open
         for f in files:
@@ -1694,9 +1695,9 @@ class App(Adw.Application):
         win.present()
 
     def show_about(self):
-        Adw.AboutDialog(application_name="Claude View", application_icon=APP_ID, version=VERSION,
-                        comments="A Linux terminal for Claude Code with vertical tabs, a grid view, live subagent panes and notifications.",
-                        website="https://github.com/FMikan/Claude-view").present(self.win)
+        Adw.AboutDialog(application_name="Termwatch", application_icon=APP_ID, version=VERSION,
+                        comments="Run many Claude Code sessions on Linux, and always know which one needs you. Not affiliated with Anthropic.",
+                        website="https://github.com/FMikan/termwatch").present(self.win)
 
 
 if __name__ == "__main__":

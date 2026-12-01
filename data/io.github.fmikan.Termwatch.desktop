@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Termwatch
+GenericName=Terminal for Claude Code
+Comment=Run many Claude Code sessions and know which one needs you: tabs, a grid, live subagent panes and notifications
+Exec=termwatch %F
+Icon=io.github.fmikan.Termwatch
+Terminal=false
+Categories=Development;GTK;
+Keywords=claude;claude code;ai;agent;subagent;terminal;tabs;worktree;
+StartupNotify=true
+StartupWMClass=termwatch
+X-GNOME-UsesNotifications=true

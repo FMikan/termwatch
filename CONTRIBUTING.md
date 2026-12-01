@@ -5,8 +5,8 @@ Thanks for helping. Bug reports, ideas and pull requests are all welcome.
 ## Run it from source
 
 ```sh
-git clone https://github.com/FMikan/Claude-view && cd Claude-view
-./claude-view            # needs GTK 4.14+, libadwaita 1.5+, VTE 0.76+ (GTK 4 build) and the claude CLI
+git clone https://github.com/FMikan/termwatch && cd termwatch
+./termwatch              # needs GTK 4.14+, libadwaita 1.5+, VTE 0.76+ (GTK 4 build) and the claude CLI
 python3 smoke_test.py    # walks through tabs, grid, hooks, agent panes and state (needs a desktop session)
 ```
 
@@ -14,7 +14,7 @@ The smoke test uses a throwaway config and its own application id, so it never t
 
 ## How the code is laid out
 
-Everything lives in the single file `claude-view`:
+Everything lives in the single file `termwatch`:
 
 - `hook()` and `statusline()` at the top run inside Claude Code (as its hooks and status line) and forward events to the app over D-Bus.
 - `Tab` is one terminal (a Claude session, a plain shell or a read-only agent pane) plus its sidebar row.
@@ -32,4 +32,4 @@ Keep it that way: one file, the standard library and the GNOME stack, no new dep
 
 ## Reporting a bug
 
-Open an issue with your distro, `claude-view --version`, `claude --version` and what you did. If a tab misbehaves, the output of running `claude-view` from a terminal helps a lot.
+Open an issue with your distro, `termwatch --version`, `claude --version` and what you did. If a tab misbehaves, the output of running `termwatch` from a terminal helps a lot.
