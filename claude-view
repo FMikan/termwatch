@@ -134,6 +134,12 @@ HOOKS = json.dumps({"statusLine": {"type": "command", "command": _cmd + " --stat
     "PreToolUse": [{"matcher": "AskUserQuestion", **_h}],
     "PermissionRequest": [_h],  # prints nothing: the dialog still shows; the notification gets Allow/Deny
 }})
+MODELS = [("", "Default"), ("best", "Best available"), ("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"),
+          ("haiku", "Haiku"), ("opusplan", "Opus to plan, Sonnet to work")]
+MODES = [("", "Default: ask before changes"), ("acceptEdits", "Accept edits"), ("plan", "Plan only"), ("auto", "Auto"),
+         ("dontAsk", "Only pre-approved tools"), ("bypassPermissions", "Bypass permissions: never ask")]
+EFFORTS = [("", "Default"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high"),
+           ("max", "Max")]
 
 URL_RE = r"(https?|file)://[^\s<>\"'`)\]]+[^\s<>\"'`)\].,:;!?]"
 PCRE2_MULTILINE = 0x00000400
@@ -282,7 +288,7 @@ class Tab:
     _ids = 0
 
     def __init__(self, win, cwd, kind, session=None, args=(), name="", color="none", pinned=False, in_grid=True,
-                 parent=None, agent=None, lazy=False):
+                 parent=None, agent=None, lazy=False, flags=()):
         Tab._ids += 1
         self.id = str(Tab._ids)
         self.win, self.cwd, self.kind, self.session, self.args = win, cwd, kind, session, list(args)
@@ -293,6 +299,7 @@ class Tab:
         self.spawned, self.changes, self.perm_at, self.perm_key = False, None, 0.0, ""
         self.perm = ""  # token of the permission notification that may still answer; cleared once you look
         self.pending = b""  # typed into the shell once it has started
+        self.flags = list(flags)  # --model / --permission-mode / --effort, kept across restarts
         self.ctx, self.size, self.cost = None, None, None
         self.parent, self.agents, self.agent, self.done, self.menu = parent, [], agent, False, None
         self.done_at, self.dead = 0.0, False
@@ -415,7 +422,7 @@ class Tab:
         self.spawned = True
         claude = shutil.which("claude")  # looked up each time, so installing it works without a restart
         if self.kind == "claude" and claude:
-            argv = [claude, "--settings", HOOKS] + (["--resume", self.session] if self.session else self.args)
+            argv = [claude, "--settings", HOOKS, *self.flags] + (["--resume", self.session] if self.session else self.args)
         else:
             if self.kind == "claude":
                 self.term.feed(b"\x1b[1mclaude was not found.\x1b[0m Install it, then open a new tab:\r\n"
@@ -800,6 +807,7 @@ class Window(Adw.ApplicationWindow):
         self.listbox.set_sort_func(lambda a, b: self.flat().index(a.tab) - self.flat().index(b.tab))
         self.listbox.connect("row-selected", lambda _, r: r and r.tab is not self.current and self.select(r.tab))
         add_menu = Gio.Menu()
+        add_menu.append("New session with options…", "app.new-session")
         add_menu.append("Claude in the same folder", "app.new-claude")
         add_menu.append("Claude in a new git worktree", "app.new-worktree")
         add_menu.append("Resume a conversation…", "app.resume")
@@ -871,6 +879,8 @@ class Window(Adw.ApplicationWindow):
         buttons = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER)
         buttons.append(Gtk.Button(label="Open Folder…", action_name="app.new-claude-in",
                                   css_classes=["pill", "suggested-action"]))
+        buttons.append(Gtk.Button(label="New Session…", action_name="app.new-session", css_classes=["pill"],
+                                  tooltip_text="Model, permission mode, effort, git worktree, first message"))
         if self.offer:
             n = len(self.offer)
             restore = Gtk.Button(label=f"Restore {n} Tab{'s' * (n > 1)}", css_classes=["pill"],
@@ -899,7 +909,8 @@ class Window(Adw.ApplicationWindow):
             self.add_tab(t.get("cwd"), t.get("kind", "claude"), select=i == sel, lazy=True,
                          session=str(t["session"]) if t.get("session") else None, name=str(t.get("name") or ""),
                          color=t.get("color") if t.get("color") in dict(COLORS) else "none",
-                         pinned=t.get("pinned") is True, in_grid=t.get("grid") is not False)
+                         pinned=t.get("pinned") is True, in_grid=t.get("grid") is not False,
+                         flags=[f for f in t.get("flags") or [] if isinstance(f, str)])
 
     # --- tabs ---
     def add_tab(self, cwd=None, kind="claude", select=True, **opts):
@@ -956,7 +967,7 @@ class Window(Adw.ApplicationWindow):
 
         def go():
             again = dict(cwd=tab.dir, kind=tab.kind, session=tab.session, name=tab.name, color=tab.color,
-                         pinned=tab.pinned, in_grid=tab.in_grid)
+                         pinned=tab.pinned, in_grid=tab.in_grid, flags=tab.flags)
             tab.kill()
             self.remove_tab(tab)
             if self.tabs:
@@ -1357,6 +1368,70 @@ class Window(Adw.ApplicationWindow):
         self.limits.set_visible(bool(parts))
         (self.limits.add_css_class if top >= 80 else self.limits.remove_css_class)("warning")
 
+    def new_session(self):
+        """A Claude tab with options: folder, model, permission mode, effort, worktree, first message, copies."""
+        folder = [self.current.dir if self.current else GLib.get_home_dir()]
+        shown = Adw.ButtonContent(icon_name="folder-open-symbolic", label=tilde(folder[0]))
+        folder_btn = Gtk.Button(child=shown, valign=Gtk.Align.CENTER, css_classes=["flat"], tooltip_text="Choose a folder")
+
+        def picked(dlg, res):
+            try:
+                folder[0] = dlg.select_folder_finish(res).get_path()
+                shown.set_label(tilde(folder[0]))
+            except GLib.Error:
+                pass  # cancelled
+        folder_btn.connect("clicked", lambda *_: Gtk.FileDialog(initial_folder=Gio.File.new_for_path(folder[0]))
+                           .select_folder(self, None, picked))
+        where = Adw.ActionRow(title="Folder")
+        where.add_suffix(folder_btn)
+        worktree = Adw.SwitchRow(title="New git worktree",
+                                 subtitle="Its own branch and folder, so parallel sessions don't touch the same files")
+        copies = Adw.SpinRow.new_with_range(1, 6, 1)
+        copies.set_title("Parallel copies")
+        copies.set_subtitle("The same first message, each copy in its own worktree, side by side in the grid")
+        name = Adw.EntryRow(title="Tab name (optional)")
+        prompt = Adw.EntryRow(title="First message (optional)")
+        combos = [Adw.ComboRow(title=title, model=Gtk.StringList.new([label for _, label in choices]))
+                  for title, choices in (("Model", MODELS), ("Permissions", MODES), ("Effort", EFFORTS))]
+        page = Adw.PreferencesPage()
+        for rows in ((where, worktree, copies), (name, *combos), (prompt,)):
+            group = Adw.PreferencesGroup()
+            for r in rows:
+                group.add(r)
+            page.add(group)
+        start = Gtk.Button(label="Start", css_classes=["suggested-action"])
+        head = Adw.HeaderBar()
+        head.pack_end(start)
+        view = Adw.ToolbarView(content=page)
+        view.add_top_bar(head)
+        d = Adw.Dialog(title="New Session", content_width=520, content_height=640, child=view)
+
+        def go(*_):
+            n, label, msg = int(copies.get_value()), name.get_text().strip(), prompt.get_text().strip()
+            wt = worktree.get_active() or n > 1
+            if wt and subprocess.run(["git", "-C", folder[0], "rev-parse", "--is-inside-work-tree"],
+                                     capture_output=True).returncode:
+                self.toast("A worktree needs a git repo: pick a folder inside one.")
+                return
+            flags = []
+            for opt, choices, row in zip(("--model", "--permission-mode", "--effort"), (MODELS, MODES, EFFORTS), combos):
+                if choices[row.get_selected()][0]:
+                    flags += [opt, choices[row.get_selected()][0]]
+            slug = re.sub(r"[^a-z0-9]+", "-", (label or msg[:40] or "session").lower()).strip("-")[:40] or "session"
+            slug += time.strftime("-%m%d-%H%M")
+            d.close()
+            for i in range(n):
+                # A named worktree, or claude would take the first message as the worktree's name.
+                args = [f"--worktree={slug}" + f"-{i + 1}" * (n > 1)] * wt + ["-n", label] * bool(label)
+                args += (["--"] if msg.startswith("-") else []) + [msg] * bool(msg)
+                self.add_tab(folder[0], flags=flags, args=args, select=i == 0,
+                             name=label + f" {i + 1}" * (n > 1 and bool(label)))
+            if n > 1:
+                self.set_grid(True)
+        start.connect("clicked", go)
+        prompt.connect("entry-activated", go)
+        d.present(self)
+
     def update_badge(self):
         """Number of tabs waiting for you, shown on the dock icon (Ubuntu Dock / Dash to Dock / Plank)."""
         n = sum(bool(t.attn) for t in self.tabs)
@@ -1385,7 +1460,8 @@ class Window(Adw.ApplicationWindow):
                 "size": list(self.get_default_size()), "maximized": self.is_maximized(),
                 "selected": self.tabs.index(root) if root in self.tabs else self.selected,
                 "tabs": [{"cwd": t.dir, "kind": t.kind, "session": t.session, "name": t.name,
-                          "color": t.color, "pinned": t.pinned, "grid": t.in_grid} for t in self.tabs]
+                          "color": t.color, "pinned": t.pinned, "grid": t.in_grid, "flags": t.flags}
+                         for t in self.tabs]
                 or self.offer}  # quitting from the start page keeps the tabs it offered
         os.makedirs(CONFIG, exist_ok=True)
         with open(STATE + ".tmp", "w") as f:
@@ -1473,6 +1549,7 @@ class App(Adw.Application):
             "next": (lambda: w().cycle(1), ["<Ctrl>Page_Down"]),
             "next-waiting": (lambda: w().next_waiting(), ["<Ctrl><Shift>a"]),
             "switcher": (lambda: w().switcher(), ["<Ctrl><Shift>k"]),
+            "new-session": (lambda: w().new_session(), ["<Ctrl><Shift>s"]),
             "changes": (lambda: cur() and (cur().parent or cur()).show_changes(), ["<Ctrl><Shift>d"]),
             "prev": (lambda: w().cycle(-1), ["<Ctrl>Page_Up"]),
             "search": (lambda: (w().search_bar.set_search_mode(True), w().search.grab_focus()), ["<Ctrl><Shift>f"]),
@@ -1599,6 +1676,7 @@ class App(Adw.Application):
                 ("Next / previous tab", "<Ctrl>Page_Down <Ctrl>Page_Up"), ("Jump to tab 1–9", "<Alt>1...9"),
                 ("Next tab waiting for you", "<Ctrl><Shift>a"), ("Find a tab or conversation", "<Ctrl><Shift>k"),
                 ("Changes in this tab's folder (git diff)", "<Ctrl><Shift>d"),
+                ("New session with options", "<Ctrl><Shift>s"),
                 ("Find in terminal", "<Ctrl><Shift>f"), ("Copy / paste", "<Ctrl><Shift>c <Ctrl><Shift>v"),
                 ("Newline in a Claude message", "<Shift>Return"), ("Zoom", "<Ctrl>plus <Ctrl>minus <Ctrl>0"),
                 ("Preferences", "<Ctrl>comma")]
