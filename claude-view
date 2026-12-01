@@ -410,7 +410,10 @@ class Tab:
 
     def on_title(self, term):
         # Claude puts ✳ or a spinner before the conversation topic; strip the symbols.
-        self.title = re.sub(r"^[^\w(\[]+", "", term.get_window_title() or "").strip()
+        title = re.sub(r"^[^\w(\[]+", "", term.get_window_title() or "").strip()
+        if title == self.title:
+            return
+        self.title = title
         self.refresh()
         self.win.update_title()
 
