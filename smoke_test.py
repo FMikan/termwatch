@@ -186,7 +186,8 @@ def check():
     w.get_visible_dialog().close()
     sh = w.add_tab(ROOT, "shell")
     sh.pending = b"echo pending-$((40 + 2))\n"  # how "Open Pull Request" types its command once the shell is up
-    assert wait(lambda: "pending-42" in sh.term.get_text_format(cv.Vte.Format.TEXT), 10), "pending input was lost"
+    assert wait(lambda: "pending-42" in sh.term.get_text_format(cv.Vte.Format.TEXT), 10), \
+        "pending input was lost (a blanked screen also stalls the terminals)"
     w.close_tab(sh)
 
     w.search.set_text("x")
