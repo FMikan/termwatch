@@ -42,8 +42,8 @@ def term_text(term, needle):
     return term.get_text_format(cv.Vte.Format.TEXT)
 
 
-def wait(cond):
-    end = time.monotonic() + 3
+def wait(cond, secs=3):
+    end = time.monotonic() + secs
     while not cond() and time.monotonic() < end:
         GLib.MainContext.default().iteration(False)
         time.sleep(0.01)
@@ -57,6 +57,7 @@ def check():
     assert w.stack.get_visible_child_name() == "tabs" and not w.offer
     a, b, c = w.tabs
     assert wait(lambda: a.branch), "git branch was not read"
+    assert a.spawned and not b.spawned and not c.spawned  # restored tabs start when they are first shown
 
     c.row.activate_action("tab.pin", None)
     assert w.tabs[0] is c and c.pinned, "pinned tab is not on top"
@@ -122,7 +123,7 @@ def check():
 
     # Informational notifications stay quiet; idle and API errors clear the spinner.
     w.select(c)
-    a.set_attn(False)
+    a.set_attn("")
     w.on_hook({"tab": a.id, "event": "UserPromptSubmit", "session": "s1"})
     w.on_hook({"tab": a.id, "event": "Notification", "kind": "agent_completed", "text": "x finished"})
     assert a.busy and not a.attn
@@ -140,6 +141,54 @@ def check():
     assert wait(lambda: d.dead) and "exited with code 1" in term_text(d.term, "code 1")
     w.close_tab(d)
 
+    # Two attention levels, "next waiting" (blocked first), at most 3 agents next to the main tab.
+    w.select(c)
+    w.on_hook({"tab": a.id, "event": "Stop", "text": "All done"})
+    w.on_hook({"tab": b.id, "event": "PreToolUse", "text": "Which one?"})
+    assert a.attn == "done" and b.attn == "ask" and w.badge == 2, (a.attn, b.attn, w.badge)
+    w.next_waiting()
+    assert w.current is b and not b.attn
+    w.next_waiting()
+    assert w.current is a
+    for i in range(5):
+        w.on_hook({"tab": a.id, "event": "SubagentStart", "agent": f"y{i}", "transcript": os.path.join(tdir, "s2.jsonl")})
+    assert w.shown == 4 and not a.agents[0].in_grid, w.shown
+    w.cycle(1)
+    assert w.current is not None and not w.current.agent  # cycling skips agent panes
+    w.switcher()
+    assert w.get_visible_dialog()
+    w.get_visible_dialog().close()
+    a.show_changes()  # git diff of the repo this test lives in
+    assert wait(lambda: a.changes.term.get_text_format(cv.Vte.Format.TEXT).strip())
+    a.changes.close()
+    assert a.changes is None
+
+    # Context meter and usage limits (from the statusLine), Allow from a notification, the New Session dialog.
+    w.on_hook({"tab": a.id, "event": "Status", "ctx": 42.4, "size": 1000000, "cost": 1.5,
+               "limits": {"five_hour": {"used_percentage": 85, "resets_at": time.time() + 3600}}})
+    assert a.meter.get_label() == "42%" and w.limits.get_label() == "5h 85%" and w.limits.has_css_class("warning")
+    w.select(a)
+    w.on_hook({"tab": c.id, "event": "PermissionRequest", "tool": "Bash", "input": {"command": "rm -rf dist"}})
+    assert c.attn == "ask"
+    c.term.feed("Bash command\r\n  rm -rf dist\r\nDo you want to proceed?\r\n❯ 1. Yes\r\n  2. No\r\n"
+                "Esc to cancel · Tab to amend\r\n".encode())
+    term_text(c.term, "Esc to cancel")
+    token = c.perm
+    w.permit(c.id, "old-token", "allow")
+    assert w.current is c and not c.perm  # an older notification: no answer, the tab is shown instead
+    w.select(a)
+    w.on_hook({"tab": c.id, "event": "PermissionRequest", "tool": "Bash", "input": {"command": "rm -rf dist"}})
+    assert c.perm and c.perm != token and c.perm_key == "rm-rfdist"
+    w.permit(c.id, c.perm, "allow")
+    assert not c.attn and not c.perm and w.current is a  # answered in place, without switching tabs
+    w.new_session()
+    assert w.get_visible_dialog()
+    w.get_visible_dialog().close()
+    sh = w.add_tab(ROOT, "shell")
+    sh.pending = b"echo pending-$((40 + 2))\n"  # how "Open Pull Request" types its command once the shell is up
+    assert wait(lambda: "pending-42" in sh.term.get_text_format(cv.Vte.Format.TEXT), 10), "pending input was lost"
+    w.close_tab(sh)
+
     w.search.set_text("x")
     w.find(None)
     w.find(False)
@@ -148,12 +197,14 @@ def check():
     w.close_tab(b)
     assert b not in w.tabs
 
+    a.flags = ["--effort", "high"]
     w.save()
     with open(cv.STATE) as f:
         st = json.load(f)
     assert [t["pinned"] for t in st["tabs"]] == [True, False]
     assert st["tabs"][1]["color"] == "red" and st["tabs"][1]["session"] == "s1"
     assert st["theme"] == "dark" and st["font"] == "Monospace 12" and not st["grid"]
+    assert len(st["size"]) == 2 and isinstance(st["selected"], int) and st["tabs"][1]["flags"] == ["--effort", "high"]
     result["ok"] = True
 
 
