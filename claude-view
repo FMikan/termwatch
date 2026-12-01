@@ -248,7 +248,7 @@ class Tab:
         # attn: "" | "ask" (Claude is blocked on you) | "done" (finished, your turn)
         self.pid, self.title, self.busy, self.attn, self.last_sound = None, "", False, "", 0.0
         self.branch, self.dirty, self.ahead, self.behind, self.git_running = "", False, 0, 0, False
-        self.spawned = False
+        self.spawned, self.changes = False, None
         self.parent, self.agents, self.agent, self.done, self.menu = parent, [], agent, False, None
         self.done_at, self.dead = 0.0, False
 
@@ -325,7 +325,8 @@ class Tab:
 
         # Right-click a tab: rename, pin, color, close.
         acts = Gio.SimpleActionGroup()
-        for aname, fn in (("rename", self.rename), ("close", lambda: win.close_tab(self))):
+        for aname, fn in (("rename", self.rename), ("close", lambda: win.close_tab(self)),
+                          ("changes", self.show_changes)):
             a = Gio.SimpleAction.new(aname, None)
             a.connect("activate", lambda *_, fn=fn: fn())
             acts.add_action(a)
@@ -486,6 +487,10 @@ class Tab:
                 t.refresh()
         self.win.update_title()
 
+    def show_changes(self):
+        self.changes = self.changes or Changes(self)
+        self.changes.present()
+
     def tail(self, final=False):
         """Read new lines of the agent transcript (JSONL) and print them to the terminal."""
         base = self.agent["path"].removesuffix(".jsonl")
@@ -644,6 +649,67 @@ class Tab:
             return False
         self.term.paste_text(" ".join(shlex.quote(p) for p in paths) + " ")
         return True
+
+
+class Changes(Adw.Window):
+    """A tab's uncommitted changes (git diff against HEAD). Select lines and ask Claude about them."""
+    GIT = ('cd "$1" && git -c color.ui=always status --short && echo && '
+           'git -c color.ui=always --no-pager diff HEAD --stat && echo && git -c color.ui=always --no-pager diff HEAD')
+
+    def __init__(self, tab):
+        super().__init__(transient_for=tab.win, default_width=980, default_height=720)
+        self.tab = tab
+        t = self.term = Vte.Terminal(hexpand=True, vexpand=True, input_enabled=False)
+        t.set_scrollback_lines(-1)  # the whole diff
+        t.set_font(tab.win.font)
+        t.set_font_scale(tab.win.zoom)
+        fg, bg, pal = PALETTES["dark" if Adw.StyleManager.get_default().get_dark() else "light"]
+        t.set_colors(rgba(fg), rgba(bg), [rgba(c) for c in pal])
+        ask = Gtk.Button(label="Ask Claude About Selection", css_classes=["suggested-action"], sensitive=False,
+                         tooltip_text="Pastes the selected lines into the Claude tab, so you can add your question")
+        ask.connect("clicked", lambda *_: self.ask())
+        t.connect("selection-changed", lambda term: ask.set_sensitive(term.get_has_selection()))
+        refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh (also after every Claude turn)")
+        refresh.connect("clicked", lambda *_: self.refresh())
+        self.wtitle = Adw.WindowTitle()
+        head = Adw.HeaderBar(title_widget=self.wtitle)
+        head.pack_start(refresh)
+        head.pack_end(ask)
+        inner = Gtk.Box()
+        inner.append(t)
+        inner.append(Gtk.Scrollbar(orientation=Gtk.Orientation.VERTICAL, adjustment=t.get_vadjustment()))
+        view = Adw.ToolbarView(content=inner)
+        view.add_top_bar(head)
+        self.set_content(view)
+        self.connect("close-request", lambda *_: setattr(tab, "changes", None) or False)
+        self.refresh()
+
+    def refresh(self):
+        self.wtitle.set_title(f"Changes  ·  {self.tab.label}")
+        self.wtitle.set_subtitle(tilde(self.tab.dir))
+        p = Gio.Subprocess.new(["sh", "-c", self.GIT, "sh", self.tab.dir],
+                               Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE)
+        p.communicate_utf8_async(None, None, self.on_diff)
+
+    def on_diff(self, p, res):
+        try:
+            out = p.communicate_utf8_finish(res)[1] or ""
+        except GLib.Error as e:
+            out = e.message
+        if p.get_successful() and not out.strip():
+            out = "No uncommitted changes."
+        self.term.reset(True, True)
+        self.term.feed(out.replace("\n", "\r\n").encode())
+
+    def ask(self):
+        sel = (self.term.get_text_selected(Vte.Format.TEXT) or "").strip("\n")
+        if not self.tab.spawned and not self.tab.done:  # a restored tab that hasn't been opened yet
+            self.tab.win.select(self.tab)
+            self.tab.win.toast("Starting Claude in that tab. Ask again in a moment.")
+        elif sel and not self.tab.done:
+            self.tab.term.paste_text(f"About this part of the changes:\n```diff\n{sel}\n```\n")
+            self.tab.win.present()
+            self.tab.win.select(self.tab)
 
 
 class Window(Adw.ApplicationWindow):
@@ -840,6 +906,8 @@ class Window(Adw.ApplicationWindow):
 
     def drop_widgets(self, tab):
         tab.done = True  # stops transcript tailing in agent views
+        if tab.changes:
+            tab.changes.destroy()
         if tab.menu:
             tab.menu.unparent()
         self.listbox.remove(tab.row)
@@ -1129,6 +1197,8 @@ class Window(Adw.ApplicationWindow):
                 ag.finish()
         elif ev in ("Stop", "StopFailure"):
             tab.refresh_git()
+            if tab.changes:
+                tab.changes.refresh()
             if ev == "Stop" and m.get("bg"):
                 return  # agents still run in the background; Claude continues when they finish
             for a in tab.agents if ev == "Stop" else ():  # StopFailure doesn't say what still runs
@@ -1259,6 +1329,9 @@ class App(Adw.Application):
         for key, label in COLORS:
             colors.append(label, f"tab.color::{key}")
         self.tab_menu.append_submenu("Color", colors)
+        more = Gio.Menu()
+        more.append("Show Changes", "tab.changes")
+        self.tab_menu.append_section(None, more)
         self.tab_menu.append("Close", "tab.close")
 
         w = lambda: self.win  # noqa: E731
@@ -1277,6 +1350,7 @@ class App(Adw.Application):
             "next": (lambda: w().cycle(1), ["<Ctrl>Page_Down"]),
             "next-waiting": (lambda: w().next_waiting(), ["<Ctrl><Shift>a"]),
             "switcher": (lambda: w().switcher(), ["<Ctrl><Shift>k"]),
+            "changes": (lambda: cur() and (cur().parent or cur()).show_changes(), ["<Ctrl><Shift>d"]),
             "prev": (lambda: w().cycle(-1), ["<Ctrl>Page_Up"]),
             "search": (lambda: (w().search_bar.set_search_mode(True), w().search.grab_focus()), ["<Ctrl><Shift>f"]),
             "copy": (lambda: w().get_focus().activate_action("clipboard.copy", None) if in_find()
@@ -1398,6 +1472,7 @@ class App(Adw.Application):
                 ("Close tab", "<Ctrl><Shift>w"), ("Grid / tabs", "<Ctrl><Shift>g"), ("Sidebar", "F9"),
                 ("Next / previous tab", "<Ctrl>Page_Down <Ctrl>Page_Up"), ("Jump to tab 1–9", "<Alt>1...9"),
                 ("Next tab waiting for you", "<Ctrl><Shift>a"), ("Find a tab or conversation", "<Ctrl><Shift>k"),
+                ("Changes in this tab's folder (git diff)", "<Ctrl><Shift>d"),
                 ("Find in terminal", "<Ctrl><Shift>f"), ("Copy / paste", "<Ctrl><Shift>c <Ctrl><Shift>v"),
                 ("Newline in a Claude message", "<Shift>Return"), ("Zoom", "<Ctrl>plus <Ctrl>minus <Ctrl>0"),
                 ("Preferences", "<Ctrl>comma")]
