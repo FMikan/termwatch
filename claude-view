@@ -48,6 +48,8 @@ def hook():
             # Only agents and workflows wake Claude up again; a dev server or monitor in the background never ends.
             "bg": sum(1 for t in d.get("background_tasks") or [] if isinstance(t, dict)
                       and t.get("type") in ("subagent", "workflow") and t.get("status") in ("running", "pending")),
+            "tool": d.get("tool_name", ""),
+            "input": d.get("tool_input") if isinstance(d.get("tool_input"), dict) else {},
         }
         send(msg)
     except Exception:
@@ -130,6 +132,7 @@ HOOKS = json.dumps({"statusLine": {"type": "command", "command": _cmd + " --stat
     "SubagentStart": [_h],
     "SubagentStop": [_h],
     "PreToolUse": [{"matcher": "AskUserQuestion", **_h}],
+    "PermissionRequest": [_h],  # prints nothing: the dialog still shows; the notification gets Allow/Deny
 }})
 
 URL_RE = r"(https?|file)://[^\s<>\"'`)\]]+[^\s<>\"'`)\].,:;!?]"
@@ -287,7 +290,8 @@ class Tab:
         # attn: "" | "ask" (Claude is blocked on you) | "done" (finished, your turn)
         self.pid, self.title, self.busy, self.attn, self.last_sound = None, "", False, "", 0.0
         self.branch, self.dirty, self.ahead, self.behind, self.git_running = "", False, 0, 0, False
-        self.spawned, self.changes = False, None
+        self.spawned, self.changes, self.perm_at, self.perm_key = False, None, 0.0, ""
+        self.perm = ""  # token of the permission notification that may still answer; cleared once you look
         self.pending = b""  # typed into the shell once it has started
         self.ctx, self.size, self.cost = None, None, None
         self.parent, self.agents, self.agent, self.done, self.menu = parent, [], agent, False, None
@@ -933,6 +937,7 @@ class Window(Adw.ApplicationWindow):
         self.current = tab
         root = tab.parent or tab  # an agent pane shows next to its main tab
         root.set_attn("")
+        root.perm = ""
         self.app.withdraw_notification(root.id)
         if self.listbox.get_selected_row() is not tab.row:
             self.listbox.select_row(tab.row)
@@ -1112,6 +1117,8 @@ class Window(Adw.ApplicationWindow):
             if self.current:
                 root = self.current.parent or self.current
                 root.set_attn("")
+                root.perm = ""
+                self.app.withdraw_notification(root.id)
             self.poll_git()
 
     def poll_git(self):
@@ -1223,6 +1230,8 @@ class Window(Adw.ApplicationWindow):
         if not tab:
             return
         ev = m.get("event")
+        if ev not in ("Status", "Notification", "SubagentStart", "SubagentStop"):
+            tab.perm = ""  # the conversation moved on: an older Allow/Deny must not answer what comes next
         if ev == "SessionStart":
             # Session folder (a new one for worktrees) and a resumed conversation.
             cwd = m.get("cwd")
@@ -1275,6 +1284,16 @@ class Window(Adw.ApplicationWindow):
                 self.alert(tab, "Stopped: " + (text[:240] or "an error"))
         elif ev == "PreToolUse":
             self.alert(tab, "Question: " + (m.get("text") or "Claude has a question."))
+        elif ev == "PermissionRequest":
+            tab.perm_at, inp = time.monotonic(), m.get("input") or {}
+            what = " ".join(x for x in (m.get("tool"), tool_summary(inp)) if x)
+            # What the dialog shows: the command, or the file's name. Allow only answers a dialog showing it.
+            key = os.path.basename(str(inp["file_path"])) if inp.get("file_path") else tool_summary(inp)
+            tab.perm_key = "".join(key.split())[:24]
+            tab.perm = os.urandom(8).hex()  # unique across restarts too: tab ids start at 1 every run
+            self.alert(tab, f"Allow {what}?", permit=True)
+        elif ev == "Notification" and m.get("kind") == "permission_prompt" and time.monotonic() - tab.perm_at < 300:
+            pass  # the PermissionRequest notification (with Allow/Deny) already covers this prompt
         elif ev == "Status":
             tab.ctx, tab.size, tab.cost = m.get("ctx"), m.get("size"), m.get("cost")
             tab.refresh()
@@ -1286,7 +1305,7 @@ class Window(Adw.ApplicationWindow):
         elif ev == "Notification" and m.get("kind") in NEEDS_YOU:
             self.alert(tab, m.get("text") or "Claude needs your attention.")
 
-    def alert(self, tab, text, level="ask"):
+    def alert(self, tab, text, level="ask", permit=False):
         cur = self.current
         if self.is_active() and cur and tab in (cur, cur.parent):
             return
@@ -1300,7 +1319,28 @@ class Window(Adw.ApplicationWindow):
         n.set_body(text)
         n.set_priority(Gio.NotificationPriority.HIGH)
         n.set_default_action_and_target("app.focus-tab", GLib.Variant("s", tab.id))
+        if permit:
+            for label, answer in (("Allow", "allow"), ("Deny", "deny")):
+                n.add_button_with_target(label, "app.permit", GLib.Variant("(sss)", (tab.id, tab.perm, answer)))
         self.app.send_notification(tab.id, n)  # the same id replaces this tab's previous notification
+
+    def permit(self, tab_id, token, answer):
+        """Allow/Deny from a notification: answer the permission dialog in that tab, if it is still that one."""
+        tab = self.tab_by_id(tab_id)
+        if not tab or not token or tab.perm != token:
+            if tab:
+                self.focus_tab(tab_id)  # an older notification: show the tab instead of answering
+            return
+        tab.perm = ""
+        screen = tab.term.get_text_format(Vte.Format.TEXT)
+        # "1. Yes" first: digits pick options. (When No comes first, digits are off: answer in the terminal.)
+        # And the dialog must show what the notification asked about.
+        if "Esc to cancel" in screen and re.search(r"\b1\. Yes", screen) and tab.perm_key in "".join(screen.split()):
+            tab.term.feed_child(b"1" if answer == "allow" else b"\x1b")
+            tab.set_attn("")
+            self.app.withdraw_notification(tab.id)
+        elif tab:
+            self.focus_tab(tab_id)  # the dialog changed or needs the keyboard: show the tab
 
     def show_limits(self, limits):
         parts, tips, top = [], [], 0
@@ -1467,6 +1507,9 @@ class App(Adw.Application):
         hook = Gio.SimpleAction.new("hook", GLib.VariantType("s"))
         hook.connect("activate", lambda _, p: self.win and self.win.on_hook(json.loads(p.get_string())))
         self.add_action(hook)
+        permit = Gio.SimpleAction.new("permit", GLib.VariantType("(sss)"))
+        permit.connect("activate", lambda _, p: self.win and self.win.permit(*p.unpack()))
+        self.add_action(permit)
         focus = Gio.SimpleAction.new("focus-tab", GLib.VariantType("s"))
         focus.connect("activate", lambda _, p: self.win and self.win.focus_tab(p.get_string()))
         self.add_action(focus)
