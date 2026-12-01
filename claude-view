@@ -785,7 +785,7 @@ class Window(Adw.ApplicationWindow):
         return [x for t in self.tabs for x in (t, *t.agents)]
 
     def add_agent(self, parent, agent):
-        ag = Tab(self, parent.cwd, "agent", parent=parent, agent=agent, color=parent.color)
+        ag = Tab(self, parent.cwd, "agent", parent=parent, agent=agent, color=parent.color, in_grid=False)
         parent.agents.append(ag)
         self.listbox.append(ag.row)
         self.grid.attach(ag.box, 0, 0, 1, 1)
@@ -900,8 +900,14 @@ class Window(Adw.ApplicationWindow):
             # (column, row, width, height); the last tile fills its row
             cells = [(i % cols, i // cols, cols - i % cols if i == len(shown) - 1 else 1, 1) for i in range(len(shown))]
         elif root.agents and self.agents_split:
-            shown = [root, *root.agents]  # main tab on the left (2/3), agents stacked on the right
-            cells = [(0, 0, 2, len(root.agents))] + [(2, i, 1, 1) for i in range(len(root.agents))]
+            # Main tab on the left (2/3), up to 3 agents stacked on the right: running ones, then the newest.
+            ags = [a for a in root.agents if a.busy][-3:]
+            ags += [a for a in reversed(root.agents) if a not in ags][:3 - len(ags)]
+            if cur.agent and cur not in ags:
+                ags[-1] = cur
+            ags.sort(key=root.agents.index)
+            shown = [root, *ags]
+            cells = [(0, 0, 2, len(ags))] + [(2, i, 1, 1) for i in range(len(ags))]
         else:
             shown, cells = [cur], [(0, 0, 1, 1)]
         multi = len(shown) > 1
@@ -950,9 +956,9 @@ class Window(Adw.ApplicationWindow):
         self.save()
 
     def cycle(self, step):
-        flat = self.flat()
-        if flat:
-            self.select(flat[(flat.index(self.current) + step) % len(flat)])
+        if self.current:  # main tabs only; agent panes are a click away
+            i = self.tabs.index(self.current.parent or self.current)
+            self.select(self.tabs[(i + step) % len(self.tabs)])
 
     def next_waiting(self):
         """The next tab that waits for you, blocked ones (question, permission) before finished ones."""
