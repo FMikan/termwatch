@@ -40,8 +40,16 @@ Termwatch puts every session in one window, shows which ones are working, waitin
 - A desktop notification when Claude asks a question (the question is in it), needs permission, finishes (with its last message) or stops on an error such as a usage limit.
 - **Allow or Deny right in the permission notification**, without switching windows. A button only answers the dialog it was sent for; anything else just opens the tab.
 - A yellow dot when Claude is blocked on you, a green one when it has finished, and a count on the dock icon. `Ctrl+Shift+A` jumps to the next tab waiting for you.
-- How full each tab's context is, and your plan's 5-hour and 7-day usage in the header bar.
+- How full each tab's context is, next to it in the sidebar.
 - Quiet while you are looking at that tab, and respects GNOME's Do Not Disturb.
+
+### Model, limits and cost at a glance
+
+<p align="center"><img src="docs/stats.png" width="420" alt="The header bar's details: account and plan, the tab's model and context, the 5-hour and weekly limits with their reset times, and the cost"></p>
+
+- The header bar shows the model of the tab you are looking at (Opus orange, Sonnet blue, Haiku green), your plan's 5-hour and weekly limits as bars that turn amber at 80% and red at 95%, and what the open tabs have cost.
+- Click it for the details: the account and plan Claude Code is signed in with, how full the tab's context is, when each limit resets (`resets in 2h 13m, Wed 00:06`), and the cost of this tab and of all open tabs.
+- The cost is what Claude Code reports at API prices. On a Pro, Max or Team plan your subscription covers it.
 
 ### Watch every subagent work
 
@@ -55,7 +63,7 @@ Termwatch puts every session in one window, shows which ones are working, waitin
 <p align="center"><img src="docs/new-session.png" width="520" alt="The New Session dialog: folder, git worktree, parallel copies, model, permissions, effort and a first message"></p>
 
 - **New Session** (`Ctrl+Shift+S`): pick the folder, model, permission mode and effort, start in a fresh git worktree, add a first message, or launch up to six copies, each in its own worktree, side by side in the grid.
-- `Ctrl+Shift+G` puts any sessions side by side. Tick which tabs to include.
+- `Ctrl+Shift+G` puts any sessions side by side. Tick which tabs to include, drag the gap between two tiles to resize them, and drag a tile by its title onto another one to move it.
 
 ### Jump anywhere, review the diff
 
@@ -139,7 +147,7 @@ The first time you open a tab, run `/login` in it and sign in with your Claude a
 | Zoom | `Ctrl++` / `Ctrl+-` / `Ctrl+0` |
 | Preferences | `Ctrl+,` |
 
-- Right-click a tab to rename, pin or color it, and drag it to reorder.
+- Right-click a tab to rename, pin or color it, and drag it to reorder. In the grid, drag a tile by its title to move it, or the gap between tiles to resize them.
 - `+` asks which folder to open Claude in. The arrow next to it opens a session in the same folder, in a new git worktree, from a past conversation, or as a plain shell.
 - `Ctrl+V` goes straight to Claude, so pasting images from the clipboard still works.
 - `termwatch ~/project-a ~/project-b` skips the start screen and opens a Claude tab in each folder, next to last time's tabs.
@@ -159,7 +167,8 @@ claude (in a tab) ──hook──▶ termwatch --hook ──D-Bus──▶ Term
   - `SessionStart` tracks the session folder.
   - `SubagentStart` and `SubagentStop` open and close agent panes.
   - `PermissionRequest` puts Allow / Deny on the notification. The hook itself never answers, so the terminal dialog works as usual. A button presses `1` or `Esc` in the tab only if three things hold: the notification's one-time token is still valid (it expires as soon as you look at the tab or the conversation moves on), the permission dialog is on screen, and it shows the same command or file. Otherwise the button just opens the tab.
-- The status line command (`termwatch --statusline`) passes context use and usage limits to the app, then runs your own status line from your settings and prints its output, so it looks the same as before.
+- The status line command (`termwatch --statusline`) passes the model, context use, cost and usage limits to the app, then runs your own status line from your settings and prints its output, so it looks the same as before.
+- The account and plan in the header bar come from Claude Code's own `~/.claude.json`, which Termwatch only reads.
 - Agent panes follow the transcript that Claude Code writes for every subagent (`~/.claude/projects/…/subagents/agent-<id>.jsonl`).
 - Your `~/.claude/settings.json` is never modified.
 
@@ -168,7 +177,7 @@ State (tabs, grid, font, theme, sound) lives in `~/.config/termwatch/state.json`
 ## FAQ
 
 **Does anything get sent anywhere?**
-No. Termwatch has no network code of its own. Each tab runs the official `claude` CLI, and Termwatch only listens to its hook events over local D-Bus and reads the transcripts Claude Code already writes on your machine.
+No. Termwatch has no network code of its own. Each tab runs the official `claude` CLI, and Termwatch only listens to its hook events over local D-Bus and reads the transcripts Claude Code already writes on your machine. Your name, email and plan, shown in the header bar, are read from `~/.claude.json` and stay there.
 
 **Does it change my Claude Code settings?**
 No. The hooks and the status line are passed to each session it starts with `--settings`. Your `~/.claude/settings.json` is never touched, and your own status line still shows: Termwatch runs it for you.
@@ -186,7 +195,7 @@ Yes. Only the sessions Termwatch starts get its hooks.
 No. It is built on GTK 4, VTE and D-Bus, and runs on Linux desktops (X11 or Wayland).
 
 **Which Claude Code version?**
-A recent one. 0.4.0 is tested with Claude Code 2.1.333. Panes, notifications and meters rely on hooks such as `SubagentStart`, `StopFailure` and `PermissionRequest`, so update `claude` if one of them doesn't show up.
+A recent one. 0.6.0 is tested with Claude Code 2.1.334. Panes, notifications and meters rely on hooks such as `SubagentStart`, `StopFailure` and `PermissionRequest`, so update `claude` if one of them doesn't show up.
 
 ## Contributing
 
