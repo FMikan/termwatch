@@ -249,6 +249,7 @@ class Tab:
         self.pid, self.title, self.busy, self.attn, self.last_sound = None, "", False, "", 0.0
         self.branch, self.dirty, self.ahead, self.behind, self.git_running = "", False, 0, 0, False
         self.spawned, self.changes = False, None
+        self.pending = b""  # typed into the shell once it has started
         self.parent, self.agents, self.agent, self.done, self.menu = parent, [], agent, False, None
         self.done_at, self.dead = 0.0, False
 
@@ -326,10 +327,12 @@ class Tab:
         # Right-click a tab: rename, pin, color, close.
         acts = Gio.SimpleActionGroup()
         for aname, fn in (("rename", self.rename), ("close", lambda: win.close_tab(self)),
+                          ("shell", lambda: win.add_tab(self.dir, "shell")), ("pr", self.open_pr),
                           ("changes", self.show_changes)):
             a = Gio.SimpleAction.new(aname, None)
             a.connect("activate", lambda *_, fn=fn: fn())
             acts.add_action(a)
+        self.acts = acts
         pin = Gio.SimpleAction.new_stateful("pin", None, GLib.Variant("b", pinned))
         pin.connect("change-state", lambda a, v: (a.set_state(v), self.set_pinned(v.get_boolean())))
         acts.add_action(pin)
@@ -386,6 +389,9 @@ class Tab:
             term.feed(f"\r\nCould not start: {error.message}\r\n".encode())
         else:
             self.pid = pid
+            if self.pending:
+                term.feed_child(self.pending)
+                self.pending = b""
 
     def on_exit(self, term, status):
         self.pid = None  # reaped; never signal this pid again
@@ -490,6 +496,10 @@ class Tab:
     def show_changes(self):
         self.changes = self.changes or Changes(self)
         self.changes.present()
+
+    def open_pr(self):
+        """A shell tab in this folder that opens a pull request for the current branch (GitHub CLI)."""
+        self.win.add_tab(self.dir, "shell").pending = b"gh pr create --fill --web\n"
 
     def tail(self, final=False):
         """Read new lines of the agent transcript (JSONL) and print them to the terminal."""
@@ -613,6 +623,7 @@ class Tab:
         d.present(self.win)
 
     def on_row_menu(self, gesture, n, x, y):
+        self.acts.lookup_action("pr").set_enabled(bool(self.branch and shutil.which("gh")))
         r = Gdk.Rectangle()
         r.x, r.y, r.width, r.height = int(x), int(y), 1, 1
         self.menu.set_pointing_to(r)
@@ -1331,6 +1342,8 @@ class App(Adw.Application):
         self.tab_menu.append_submenu("Color", colors)
         more = Gio.Menu()
         more.append("Show Changes", "tab.changes")
+        more.append("Terminal in This Folder", "tab.shell")
+        more.append("Open Pull Request", "tab.pr")
         self.tab_menu.append_section(None, more)
         self.tab_menu.append("Close", "tab.close")
 
