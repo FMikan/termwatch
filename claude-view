@@ -247,7 +247,7 @@ class Tab:
         self.name, self.color, self.pinned, self.in_grid = name, color, pinned, in_grid
         # attn: "" | "ask" (Claude is blocked on you) | "done" (finished, your turn)
         self.pid, self.title, self.busy, self.attn, self.last_sound = None, "", False, "", 0.0
-        self.branch, self.dirty, self.git_running = "", False, False
+        self.branch, self.dirty, self.ahead, self.behind, self.git_running = "", False, 0, 0, False
         self.spawned = False
         self.parent, self.agents, self.agent, self.done, self.menu = parent, [], agent, False, None
         self.done_at, self.dead = 0.0, False
@@ -439,8 +439,10 @@ class Tab:
             sub = f"{self.agent['type']}  ·  {'done' if self.done else 'working'}"
         elif self.branch:
             sub += f"  ·  {self.branch}{'*' if self.dirty else ''}"
+            sub += f" ↑{self.ahead}" * bool(self.ahead) + f" ↓{self.behind}" * bool(self.behind)
         self.row_dir.set_label(sub)
-        self.row_dir.set_tooltip_text(sub + ("\n* = uncommitted changes" if self.dirty else ""))
+        self.row_dir.set_tooltip_text(sub + "\n* = uncommitted changes" * self.dirty
+                                      + "\n↑ ↓ = commits ahead of / behind upstream" * bool(self.ahead or self.behind))
         state = "attn" if self.attn else "busy" if self.busy else "done" if self.done else "idle"
         self.status.set_visible_child_name(state)
         self.status.set_tooltip_text({"attn": "Needs you" if self.attn == "ask" else "Finished, your turn",
@@ -474,10 +476,15 @@ class Tab:
         lines = out.splitlines() if p.get_successful() else []
         head = lines[0][3:] if lines and lines[0].startswith("## ") else ""
         branch = head.split("...")[0].removeprefix("No commits yet on ").removeprefix("Initial commit on ")
-        if (branch, len(lines) > 1) != (self.branch, self.dirty):
-            self.branch, self.dirty = branch, len(lines) > 1
-            self.refresh()
-            self.win.update_title()
+        ahead, behind = (int(x.group(1)) if x else 0 for x in (re.search(r"\[.*ahead (\d+)", head),
+                                                              re.search(r"\[.*behind (\d+)", head)))
+        new = (branch, len(lines) > 1, ahead, behind)
+        d = self.dir
+        for t in [x for x in self.win.tabs if x.dir == d] or [self]:  # tabs in the same folder share one run
+            if new != (t.branch, t.dirty, t.ahead, t.behind):
+                t.branch, t.dirty, t.ahead, t.behind = new
+                t.refresh()
+        self.win.update_title()
 
     def tail(self, final=False):
         """Read new lines of the agent transcript (JSONL) and print them to the terminal."""
@@ -975,10 +982,15 @@ class Window(Adw.ApplicationWindow):
             if self.current:
                 root = self.current.parent or self.current
                 root.set_attn("")
+            self.poll_git()
 
     def poll_git(self):
-        for t in self.tabs:
-            t.refresh_git()
+        if self.is_active():  # nobody looks at an inactive window; catch up when it is focused again
+            dirs = set()
+            for t in self.tabs:
+                if t.dir not in dirs:  # one git run per folder
+                    dirs.add(t.dir)
+                    t.refresh_git()
         return not self.quitting
 
     def toast(self, text):
