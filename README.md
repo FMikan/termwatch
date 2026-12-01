@@ -1,63 +1,83 @@
-# Claude View
+<p align="center">
+  <img src="data/io.github.fmikan.ClaudeView.svg" width="88" alt="">
+</p>
 
-**A Linux desktop terminal for [Claude Code](https://github.com/anthropics/claude-code), built for running several sessions at once.**
+<h1 align="center">Claude View</h1>
 
-Vertical tabs, a grid view, live panes for subagents, and a desktop notification the moment Claude needs you.
+<p align="center">
+  <b>Run many Claude Code sessions on Linux, and always know which one needs you.</b><br>
+  Tabs and a grid, a live pane for every subagent, and notifications you can answer.
+</p>
 
-[![Release](https://img.shields.io/github/v/release/FMikan/Claude-view)](https://github.com/FMikan/Claude-view/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-![Linux](https://img.shields.io/badge/platform-Linux-informational)
-![GTK 4](https://img.shields.io/badge/GTK-4%20%2B%20libadwaita-4a86cf)
+<p align="center">
+  <a href="https://github.com/FMikan/Claude-view/releases/latest"><img src="https://img.shields.io/github/v/release/FMikan/Claude-view" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/platform-Linux-informational" alt="Linux">
+  <img src="https://img.shields.io/badge/GTK-4%20%2B%20libadwaita-4a86cf" alt="GTK 4 and libadwaita">
+</p>
 
-![Claude View: a Claude Code session with two subagents working in live panes next to it](docs/screenshot.png)
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#faq">FAQ</a>
+</p>
+
+![Claude View: three Claude Code sessions working on the same task in parallel git worktrees, side by side in the grid](docs/demo.gif)
 
 ## Why
 
-Claude Code works best with several sessions running in parallel: one refactoring, one writing tests, one exploring a bug in its own worktree. In a regular terminal you keep cycling through tabs to find the one that is waiting for an answer.
+Claude Code is at its best with several sessions at once: one refactoring, one writing tests, one chasing a bug in its own worktree. In a regular terminal you keep cycling through tabs to find the one that is stuck on a question, and you can't see what its subagents are doing.
 
-Claude View keeps every session in a sidebar, shows which one is working and which one is waiting, opens a live pane for every subagent, and pings you when a session needs you.
+Claude View puts every session in one window, shows which ones are working, waiting or done, streams each subagent into its own pane, and taps you on the shoulder when a session needs you. Every tab runs the real `claude` CLI with your own account. Nothing is proxied or re-implemented.
 
 ## Features
 
-**Sessions**
-- Every tab runs the real `claude` CLI, signed in with your own Claude account. Nothing is proxied or re-implemented.
-- The sidebar shows each conversation's topic, folder, git branch (`main*` means uncommitted changes, `↑2 ↓1` commits ahead of / behind upstream) and how full its context is.
-- **New session with options** (`Ctrl+Shift+S`): folder, model, permission mode, effort, a git worktree, a first message, and up to 6 parallel copies, each in its own worktree, side by side in the grid.
-- **Quick switcher** (`Ctrl+Shift+K`): type part of a name to jump to an open tab or resume a recent conversation.
-- Restored tabs start when you first open them, so twenty tabs don't start twenty sessions at once. The app remembers the selected tab and the window size.
+### Know which session needs you
+
+![Two of three sessions are waiting for a permission answer: their tiles and sidebar dots turn yellow](docs/needs-you.png)
+
+- A desktop notification when Claude asks a question (the question is in it), needs permission, finishes (with its last message) or stops on an error such as a usage limit.
+- **Allow or Deny right in the permission notification**, without switching windows. A button only answers the dialog it was sent for; anything else just opens the tab.
+- A yellow dot when Claude is blocked on you, a green one when it has finished, and a count on the dock icon. `Ctrl+Shift+A` jumps to the next tab waiting for you.
+- How full each tab's context is, and your plan's 5-hour and 7-day usage in the header bar.
+- Quiet while you are looking at that tab, and respects GNOME's Do Not Disturb.
+
+### Watch every subagent work
+
+![Two subagents reviewing code in live panes next to the main Claude Code session](docs/agents.png)
+
+- Each subagent gets its own pane next to the main session and streams what it does: tool calls, commands, results and text.
+- In the sidebar, agents sit under their parent tab with a spinner, then a checkmark.
+
+### Run the same task several times, side by side
+
+<p align="center"><img src="docs/new-session.png" width="520" alt="The New Session dialog: folder, git worktree, parallel copies, model, permissions, effort and a first message"></p>
+
+- **New Session** (`Ctrl+Shift+S`): pick the folder, model, permission mode and effort, start in a fresh git worktree, add a first message, or launch up to six copies, each in its own worktree, side by side in the grid.
+- `Ctrl+Shift+G` puts any sessions side by side. Tick which tabs to include.
+
+### Jump anywhere, review the diff
+
+<table>
+  <tr>
+    <td><img src="docs/switcher.png" alt="The quick switcher filtering open tabs and recent conversations"></td>
+    <td><img src="docs/changes.png" alt="The Changes window with a tab's git diff and the Ask Claude About Selection button"></td>
+  </tr>
+</table>
+
+- **Quick switcher** (`Ctrl+Shift+K`): type part of a name to jump to an open tab or resume a recent conversation from any folder.
+- **Changes** (`Ctrl+Shift+D`): the tab's uncommitted git diff in its own window, refreshed after every turn. Select lines and **Ask Claude About Selection** pastes them into the conversation.
+- The start screen lets you restore last time's tabs or resume a recent conversation before anything runs.
+
+### And the rest
+
+- The sidebar shows each conversation's topic, folder and git branch (`main*` = uncommitted changes, `↑2 ↓1` = ahead of / behind upstream).
+- Restored tabs start when you open them, so twenty tabs don't start twenty sessions. The selected tab and window size are remembered.
 - Closed a tab by mistake? The toast has **Reopen**.
-- The start screen lets you choose before anything runs: open a folder, restore last time's tabs (`claude --resume`), or resume one of your recent conversations from any folder.
-- Start a session in a fresh **git worktree** (`claude -w`), so parallel sessions never touch the same files.
-- Resume any past conversation from Claude's own picker.
-- Plain shell tabs for git, builds and dev servers.
-- Rename, pin, color and drag tabs to reorder them. Right-click a tab to open a terminal in its folder or open a pull request (GitHub CLI).
-- **Changes** (`Ctrl+Shift+D`): the tab's uncommitted git diff in its own window, refreshed after every Claude turn. Select lines and **Ask Claude About Selection** pastes them into the conversation.
-
-**Live subagent panes**
-- When Claude starts subagents, each one gets its own pane next to the main session.
-- Each pane streams what that agent does: tool calls, commands, results and text.
-- In the sidebar, agents sit under their parent tab with a spinner, then a checkmark when they finish.
-- Next to the main tab you see up to three agents, running ones first; the rest are a click away in the sidebar.
-
-**Notifications**
-- A desktop notification when Claude asks a question (the question is in the notification), needs permission, finishes (with its last message), or stops on an error such as a usage limit. "Finished" waits for background agents.
-- **Allow / Deny** right in the permission notification, without switching windows.
-- An orange dot when Claude is blocked on you, a green one when it has finished, and a count badge on the dock icon (Ubuntu Dock, Dash to Dock, Plank). `Ctrl+Shift+A` jumps to the next tab waiting for you.
-- Your plan's usage limits (5-hour and 7-day) in the header bar.
-- Clicking the notification jumps to the tab.
-- Stays quiet while you are looking at that tab, and respects GNOME's Do Not Disturb.
-
-**Grid**
-- `Ctrl+Shift+G` puts your sessions side by side. Tick which tabs to include.
-
-**A proper terminal**
-- Built on VTE, the engine behind GNOME Terminal.
-- Nerd Font by default.
-- Search with `Ctrl+Shift+F`.
-- `Shift+Enter` for newlines.
-- Drop a file or image to paste its path.
-- `Ctrl+click` opens links.
-- Light, dark or system theme.
+- Plain shell tabs, and from any tab's menu a terminal in its folder or a pull request (GitHub CLI).
+- Rename, pin, color and drag tabs.
+- A proper terminal: VTE (the engine behind GNOME Terminal), Nerd Font by default, search, `Shift+Enter` for newlines, drop a file to paste its path, `Ctrl+click` links, light and dark themes.
 
 ## Install
 
@@ -138,14 +158,36 @@ claude (in a tab) ──hook──▶ claude-view --hook ──D-Bus──▶ Cl
   - `UserPromptSubmit`, `Stop`, `StopFailure`, `Notification` and `PreToolUse` for `AskUserQuestion` drive the tab status and notifications.
   - `SessionStart` tracks the session folder.
   - `SubagentStart` and `SubagentStop` open and close agent panes.
-  - `PermissionRequest` puts Allow / Deny on the notification. The hook doesn't answer; the buttons press `1` or `Esc` in the tab, and only while the permission dialog is on screen.
+  - `PermissionRequest` puts Allow / Deny on the notification. The hook itself never answers, so the terminal dialog works as usual. A button presses `1` or `Esc` in the tab only if three things hold: the notification's one-time token is still valid (it expires as soon as you look at the tab or the conversation moves on), the permission dialog is on screen, and it shows the same command or file. Otherwise the button just opens the tab.
 - The status line command (`claude-view --statusline`) passes context use and usage limits to the app, then runs your own status line from your settings and prints its output, so it looks the same as before.
 - Agent panes follow the transcript that Claude Code writes for every subagent (`~/.claude/projects/…/subagents/agent-<id>.jsonl`).
 - Your `~/.claude/settings.json` is never modified.
 
 State (tabs, grid, font, theme, sound) lives in `~/.config/claude-view/state.json`.
 
-## Development
+## FAQ
+
+**Does anything get sent anywhere?**
+No. Claude View has no network code of its own. Each tab runs the official `claude` CLI, and Claude View only listens to its hook events over local D-Bus and reads the transcripts Claude Code already writes on your machine.
+
+**Does it change my Claude Code settings?**
+No. The hooks and the status line are passed to each session it starts with `--settings`. Your `~/.claude/settings.json` is never touched, and your own status line still shows: Claude View runs it for you.
+
+**API key, Bedrock or Vertex?**
+Whatever your `claude` is set up to use. It is the same CLI.
+
+**Can I keep using `claude` in my normal terminal?**
+Yes. Only the sessions Claude View starts get its hooks.
+
+**macOS or Windows?**
+No. It is built on GTK 4, VTE and D-Bus, and runs on Linux desktops (X11 or Wayland).
+
+**Which Claude Code version?**
+A recent one. 0.4.0 is tested with Claude Code 2.1.333. Panes, notifications and meters rely on hooks such as `SubagentStart`, `StopFailure` and `PermissionRequest`, so update `claude` if one of them doesn't show up.
+
+## Contributing
+
+Bug reports, ideas and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to run it from source and how the single file is laid out.
 
 ```sh
 ./claude-view            # run from source
@@ -161,7 +203,6 @@ Pushing a `v*` tag builds the `.deb` and publishes a GitHub release.
 - Sessions that keep running when the window closes (`claude --bg`)
 - Translations
 
-Ideas, issues and pull requests are welcome.
 
 ## License
 
