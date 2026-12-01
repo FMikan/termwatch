@@ -18,6 +18,10 @@ os.chmod(os.path.join(fake, "claude"), 0o755)
 os.environ["PATH"] = fake + ":" + os.environ["PATH"]
 os.environ["SHELL"] = "/bin/sh"  # not your shell: a prompt that redraws itself on resize garbles what the test types in
 cfg = tempfile.mkdtemp()
+os.environ["CLAUDE_CONFIG_DIR"] = cfg  # a made-up account, not yours
+with open(os.path.join(cfg, ".claude.json"), "w") as f:
+    json.dump({"oauthAccount": {"displayName": "Ada", "emailAddress": "ada@example.com", "organizationType": "claude_max",
+                                "userRateLimitTier": "default_claude_max_20x", "billingType": "stripe_subscription"}}, f)
 os.environ["XDG_CONFIG_HOME"] = cfg  # before GLib is imported, so the real config is untouched
 os.makedirs(os.path.join(cfg, "claude-view"))  # saved by Claude View, as before the rename: Termwatch must pick it up
 with open(os.path.join(cfg, "claude-view", "state.json"), "w") as f:
@@ -49,6 +53,14 @@ def wait(cond, secs=3):
         GLib.MainContext.default().iteration(True)
     GLib.source_remove(tick)
     return cond()
+
+
+def descendants(w):
+    c = w.get_first_child()
+    while c:
+        yield c
+        yield from descendants(c)
+        c = c.get_next_sibling()
 
 
 def check():
@@ -178,10 +190,19 @@ def check():
     assert a.changes is None
 
     # Context meter and usage limits (from the statusLine), Allow from a notification, the New Session dialog.
-    w.on_hook({"tab": a.id, "event": "Status", "ctx": 42.4, "size": 1000000, "cost": 1.5,
-               "limits": {"five_hour": {"used_percentage": 85, "resets_at": time.time() + 3600}}})
-    assert a.meter.get_label() == "42%" and w.limits.get_label() == "5h 85%" and w.limits.has_css_class("warning")
+    w.on_hook({"tab": a.id, "event": "Status", "ctx": 42.4, "size": 1000000, "cost": 1.5, "model": "Opus 4.5",
+               "limits": {"five_hour": {"used_percentage": 85, "resets_at": time.time() + 3600 + 930}}})
+    box, bar, pct = w.gauges["five_hour"]
+    assert a.meter.get_label() == "42%" and pct.get_label() == "85%" and bar.has_css_class("warning")
+    assert "resets in 1h 15m" in box.get_tooltip_text() and not w.gauges["seven_day"][0].get_visible()
     w.select(a)
+    assert w.chip.get_label() == "Opus 4.5" and w.chip.has_css_class("m-opus") and w.cost.get_label() == "$1.50"
+    assert cv.plan(cv.account()) == "Max · 20x" and cv.limit({"used_percentage": 50, "resets_at": 1}) == (0, 1)
+    w.stats.popup()  # the details: account, model, limits, cost
+    page = w.stats.get_popover().get_child()
+    labels = [l.get_label() for l in descendants(page) if isinstance(l, cv.Gtk.Label)]
+    assert "ada@example.com" in labels and "Max · 20x" in labels and "$1.50" in labels, labels
+    w.stats.popdown()
     w.on_hook({"tab": c.id, "event": "PermissionRequest", "tool": "Bash", "input": {"command": "rm -rf dist"}})
     assert c.attn == "ask"
     c.term.feed("Bash command\r\n  rm -rf dist\r\nDo you want to proceed?\r\n❯ 1. Yes\r\n  2. No\r\n"

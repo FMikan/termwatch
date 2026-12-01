@@ -73,6 +73,7 @@ def statusline():
         ctx, rl = d.get("context_window") or {}, d.get("rate_limits") or {}
         send({"tab": os.environ.get("TERMWATCH_TAB", ""), "event": "Status", "ctx": ctx.get("used_percentage"),
               "size": ctx.get("context_window_size"), "cost": (d.get("cost") or {}).get("total_cost_usd"),
+              "model": (d.get("model") or {}).get("display_name"),
               "limits": {k: rl[k] for k in ("five_hour", "seven_day") if isinstance(rl.get(k), dict)}})
     except Exception:
         d = {}
@@ -179,6 +180,18 @@ vte-terminal { padding: 6px 10px; }
 .meter { font-size: .8em; font-feature-settings: "tnum"; }
 .tiles.grid .tile.finished { border-color: @success_color; }
 .tab-row { padding: 6px 4px; }
+.chip { padding: 1px 9px; border-radius: 99px; font-size: .8em; font-weight: bold; }
+.chip { color: #1D1D1B; background: #CFCCC4; }
+.chip.m-opus { background: #E39A4F; } .chip.m-sonnet { background: #6FA8DC; }
+.chip.m-haiku { background: #8FBF6A; } .chip.m-fable { background: #E5675C; }
+.chip.plan { background: @accent_bg_color; color: @accent_fg_color; }
+levelbar.gauge trough { min-height: 6px; padding: 0; border-radius: 3px; background: alpha(@window_fg_color, .12); }
+levelbar.gauge block { min-height: 6px; border-radius: 3px; }
+levelbar.gauge block.filled { background: @success_bg_color; }
+levelbar.gauge.warning block.filled { background: @warning_bg_color; }
+levelbar.gauge.error block.filled { background: @error_bg_color; }
+levelbar.gauge block.empty { background: none; }
+.stats { padding: 8px 6px; }
 .tab-dir { font-size: .8em; color: alpha(@window_fg_color, .6); }
 .swatch { min-width: 10px; min-height: 10px; border-radius: 3px; }
 .c-red { background: #E5675C; } .c-orange { background: #E39A4F; } .c-green { background: #8FBF6A; }
@@ -307,6 +320,87 @@ def panes(widgets, orient, first=None):
     return p
 
 
+LIMITS = (("five_hour", "5h", "5-hour limit"), ("seven_day", "7d", "Weekly limit"))
+
+
+def account():
+    """Who Claude Code is logged in as and on which plan, from its own config file. Nothing goes online."""
+    home = os.environ.get("CLAUDE_CONFIG_DIR")
+    try:
+        with open(os.path.join(home, ".claude.json") if home else os.path.expanduser("~/.claude.json")) as f:
+            oa = json.load(f).get("oauthAccount")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return oa if isinstance(oa, dict) else {}
+
+
+def plan(oa):
+    """'Max · 20x', 'Team · 5x', 'Pro'."""
+    name = str(oa.get("organizationType") or "").removeprefix("claude_").replace("_", " ").title()
+    tier = re.search(r"(\d+x)$", str(oa.get("userRateLimitTier") or ""))
+    return f"{name} · {tier[1]}" if name and tier else name
+
+
+def limit(v):
+    """(percent used or None, reset time or None) from one of Claude's rate_limits entries."""
+    v = v if isinstance(v, dict) else {}
+    used, at = v.get("used_percentage"), v.get("resets_at")
+    used = used if isinstance(used, (int, float)) else None
+    at = at if isinstance(at, (int, float)) else None
+    if used is not None and at and at < time.time():
+        used = 0  # it reset since Claude last told us
+    return used, at
+
+
+def resets(at):
+    """'resets in 2h 14m, Tue 21:00', or 'reset Tue 21:00' once that has passed."""
+    if not at:
+        return ""
+    when, s = GLib.DateTime.new_from_unix_local(int(at)).format("%a %H:%M"), int(at - time.time())
+    if s <= 0:
+        return f"reset {when}"
+    d, h, m = s // 86400, s % 86400 // 3600, s % 3600 // 60
+    return f"resets in {f'{d}d {h}h' if d else f'{h}h {m}m' if h else f'{m}m'}, {when}"
+
+
+def heat(widget, used):
+    """Amber from 80% used, red from 95%: a bar and its percentage alike."""
+    for cls, on in (("warning", 80 <= used < 95), ("error", used >= 95)):
+        (widget.add_css_class if on else widget.remove_css_class)(cls)
+
+
+def gauge(width=-1):
+    bar = Gtk.LevelBar(css_classes=["gauge"], valign=Gtk.Align.CENTER, width_request=width)
+    for name in ("low", "high", "full"):
+        bar.remove_offset_value(name)  # colored by heat() instead
+    return bar
+
+
+def meter(title, used, detail):
+    """Title and percentage, the bar under them, then the detail."""
+    box, top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4), Gtk.Box()
+    top.append(Gtk.Label(label=title, xalign=0, hexpand=True))
+    pct = Gtk.Label(label=f"{round(used)}%", css_classes=["numeric"])
+    top.append(pct)
+    bar = gauge()
+    bar.set_value(min(used, 100) / 100)
+    for w in (pct, bar):
+        heat(w, used)
+    box.append(top)
+    box.append(bar)
+    if detail:
+        box.append(Gtk.Label(label=detail, xalign=0, css_classes=["caption", "dim-label"]))
+    return box
+
+
+def model_chip(label, model):
+    """A pill in the model family's color: Opus orange, Sonnet blue, Haiku green, Fable red."""
+    fam = next((f for f in ("opus", "sonnet", "haiku", "fable") if f in model.lower()), "other")
+    label.set_label(model)
+    label.set_css_classes(["chip", f"m-{fam}"])
+    return label
+
+
 def tool_summary(inp):
     for k in ("command", "file_path", "pattern", "path", "url", "query", "description", "prompt"):
         if isinstance(inp, dict) and inp.get(k):
@@ -334,7 +428,7 @@ class Tab:
         self.perm = ""  # token of the permission notification that may still answer; cleared once you look
         self.pending = b""  # typed into the shell once it has started
         self.flags = list(flags)  # --model / --permission-mode / --effort, kept across restarts
-        self.ctx, self.size, self.cost = None, None, None
+        self.ctx, self.size, self.cost, self.model = None, None, None, None
         self.parent, self.agents, self.agent, self.done, self.menu = parent, [], agent, False, None
         self.done_at, self.dead = 0.0, False
 
@@ -872,8 +966,24 @@ class Window(Adw.ApplicationWindow):
         head.pack_start(sidebar_btn)
         head.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=main_menu))
         head.pack_end(self.grid_btn)
-        self.limits = Gtk.Label(css_classes=["meter", "dim-label"], visible=False)  # your plan's usage limits
-        head.pack_end(self.limits)
+        # The model of the tab you look at, your plan's limits, what the open tabs cost; click for the details.
+        self.chip, self.cost, self.gauges, self.usage = Gtk.Label(valign=Gtk.Align.CENTER), Gtk.Label(), {}, {}
+        bar = Gtk.Box(spacing=12)
+        bar.append(self.chip)
+        for key, short, _ in LIMITS:
+            box, g, pct = Gtk.Box(spacing=5), gauge(36), Gtk.Label(css_classes=["caption", "numeric"])
+            for w in (Gtk.Label(label=short, css_classes=["caption", "dim-label"]), g, pct):
+                box.append(w)
+            bar.append(box)
+            self.gauges[key] = box, g, pct
+        self.cost.set_css_classes(["caption", "numeric", "dim-label"])
+        bar.append(self.cost)
+        pop = Gtk.Popover()
+        pop.connect("show", lambda p: p.set_child(self.stats_page()))
+        self.stats = Gtk.MenuButton(child=bar, popover=pop, css_classes=["flat"], visible=False,
+                                    tooltip_text="Model, plan limits and cost")
+        head.pack_end(self.stats)
+        GLib.timeout_add_seconds(30, self.update_stats)  # counts down to the resets
 
         self.search = Gtk.SearchEntry(placeholder_text="Find in terminal", hexpand=True)
         self.search.connect("search-changed", lambda *_: self.find(None))
@@ -1134,6 +1244,7 @@ class Window(Adw.ApplicationWindow):
         self.update_title()
 
     def update_title(self):
+        self.update_stats()
         if not self.current:
             return
         waiting = sum(bool(t.attn) for t in self.tabs)
@@ -1353,9 +1464,12 @@ class Window(Adw.ApplicationWindow):
             pass  # the PermissionRequest notification (with Allow/Deny) already covers this prompt
         elif ev == "Status":
             tab.ctx, tab.size, tab.cost = m.get("ctx"), m.get("size"), m.get("cost")
-            tab.refresh()
+            if isinstance(m.get("model"), str) and m["model"]:
+                tab.model = m["model"]
             if isinstance(m.get("limits"), dict):
-                self.show_limits(m["limits"])
+                self.usage = m["limits"]
+            tab.refresh()
+            self.update_stats()
         elif ev == "Notification" and m.get("kind") == "idle_prompt":
             if not any(a.busy for a in tab.agents):
                 tab.set_busy(False)  # waiting on you for a minute; also clears the spinner after Esc (no Stop then)
@@ -1399,20 +1513,83 @@ class Window(Adw.ApplicationWindow):
         elif tab:
             self.focus_tab(tab_id)  # the dialog changed or needs the keyboard: show the tab
 
-    def show_limits(self, limits):
-        parts, tips, top = [], [], 0
-        for key, short in (("five_hour", "5h"), ("seven_day", "7d")):
-            v = limits.get(key) or {}
-            if isinstance(v.get("used_percentage"), (int, float)):
-                parts.append(f"{short} {round(v['used_percentage'])}%")
-                top = max(top, v["used_percentage"])
-                if isinstance(v.get("resets_at"), (int, float)):
-                    when = GLib.DateTime.new_from_unix_local(int(v["resets_at"])).format("%a %H:%M")
-                    tips.append(f"{short} limit: {round(v['used_percentage'])}% used, resets {when}")
-        self.limits.set_label("  ·  ".join(parts))
-        self.limits.set_tooltip_text("\n".join(tips) or None)
-        self.limits.set_visible(bool(parts))
-        (self.limits.add_css_class if top >= 80 else self.limits.remove_css_class)("warning")
+    def update_stats(self):
+        """The top bar: the model of the tab you look at, your plan's limits, what the open tabs cost."""
+        tab = self.current and (self.current.parent or self.current)
+        model = tab.model if tab else None
+        model_chip(self.chip, model or "").set_visible(bool(model))
+        shown = bool(model)
+        for key, _, name in LIMITS:
+            box, bar, pct = self.gauges[key]
+            used, at = limit(self.usage.get(key))
+            box.set_visible(used is not None)
+            if used is not None:
+                shown = True
+                bar.set_value(min(used, 100) / 100)
+                pct.set_label(f"{round(used)}%")
+                for w in (bar, pct):
+                    heat(w, used)
+                box.set_tooltip_text(f"{name}: {round(used)}% used" + (f", {resets(at)}" if at else ""))
+        costs = [t.cost for t in self.tabs if isinstance(t.cost, (int, float))]
+        self.cost.set_label(f"${sum(costs):.2f}")
+        self.cost.set_visible(bool(costs))
+        self.stats.set_visible(shown or bool(costs))
+        return not self.quitting
+
+    def stats_page(self):
+        """Behind the top bar: account and plan, the tab's model and context, the limits, the cost."""
+        oa, tab = account(), self.current and (self.current.parent or self.current)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, width_request=300, css_classes=["stats"])
+
+        def text(s, *cls):
+            page.append(Gtk.Label(label=s, xalign=0, wrap=True, css_classes=list(cls)))
+
+        def section(title):
+            if page.get_first_child():
+                page.append(Gtk.Separator(margin_top=6, margin_bottom=6))
+            text(title, "caption-heading", "dim-label")
+
+        def pair(name, value):
+            row = Gtk.Box()
+            row.append(Gtk.Label(label=name, xalign=0, hexpand=True))
+            row.append(Gtk.Label(label=value, css_classes=["numeric", "heading"]))
+            page.append(row)
+
+        if oa:
+            who = Gtk.Box(spacing=8)
+            who.append(Gtk.Label(label=oa.get("displayName") or oa.get("fullName") or "Claude account", xalign=0,
+                                 hexpand=True, ellipsize=Pango.EllipsizeMode.END, css_classes=["heading"]))
+            if plan(oa):
+                who.append(Gtk.Label(label=plan(oa), valign=Gtk.Align.CENTER, css_classes=["chip", "plan"]))
+            page.append(who)
+            text(oa.get("emailAddress") or "", "dim-label")
+            if oa.get("organizationName"):
+                text(oa["organizationName"], "caption", "dim-label")
+        if tab and (tab.model or isinstance(tab.ctx, (int, float))):
+            section("Model")
+            if tab.model:
+                page.append(model_chip(Gtk.Label(halign=Gtk.Align.START), tab.model))
+            if isinstance(tab.ctx, (int, float)):
+                size = tab.size if isinstance(tab.size, int) else 0
+                size = f"of {size / 1e6:g}M tokens" if size >= 1e6 else f"of {size // 1000}k tokens" if size else ""
+                page.append(meter("Context", tab.ctx, size))
+        rows = [(name, *limit(self.usage.get(key))) for key, _, name in LIMITS]
+        if any(used is not None for _, used, _ in rows):
+            section("Plan limits")
+            for name, used, at in rows:
+                if used is not None:
+                    page.append(meter(name, used, resets(at)))
+        costs = [t.cost for t in self.tabs if isinstance(t.cost, (int, float))]
+        if costs:
+            section("Cost")
+            if tab and isinstance(tab.cost, (int, float)):
+                pair("This tab", f"${tab.cost:.2f}")
+            pair("All open tabs", f"${sum(costs):.2f}")
+            text("What these tokens would cost at API prices. Your plan covers it."
+                 if "subscription" in str(oa.get("billingType")) else "At API prices.", "caption", "dim-label")
+        if not page.get_first_child():
+            text("Start Claude in a tab to see its model, your limits and the cost.", "dim-label")
+        return page
 
     def new_session(self):
         """A Claude tab with options: folder, model, permission mode, effort, worktree, first message, copies."""
