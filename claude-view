@@ -49,17 +49,55 @@ def hook():
             "bg": sum(1 for t in d.get("background_tasks") or [] if isinstance(t, dict)
                       and t.get("type") in ("subagent", "workflow") and t.get("status") in ("running", "pending")),
         }
-        app = Gio.Application(application_id=APP_ID)
-        app.register(None)
-        if app.get_is_remote():
-            app.activate_action("hook", GLib.Variant("s", json.dumps(msg)))
-            app.get_dbus_connection().flush_sync(None)
+        send(msg)
     except Exception:
         pass  # a hook must never break Claude, even when the app is not running
 
 
+def send(msg):
+    app = Gio.Application(application_id=APP_ID)
+    app.register(None)
+    if app.get_is_remote():
+        app.activate_action("hook", GLib.Variant("s", json.dumps(msg)))
+        app.get_dbus_connection().flush_sync(None)
+
+
+def statusline():
+    """Claude's statusLine command: send context, cost and rate limits to the app, then print the user's own line."""
+    raw = sys.stdin.read()
+    try:
+        d = json.loads(raw)
+        ctx, rl = d.get("context_window") or {}, d.get("rate_limits") or {}
+        send({"tab": os.environ.get("CLAUDE_VIEW_TAB", ""), "event": "Status", "ctx": ctx.get("used_percentage"),
+              "size": ctx.get("context_window_size"), "cost": (d.get("cost") or {}).get("total_cost_usd"),
+              "limits": {k: rl[k] for k in ("five_hour", "seven_day") if isinstance(rl.get(k), dict)}})
+    except Exception:
+        d = {}
+    # Ours replaces the user's statusLine (--settings wins), so run theirs: local, project, then user settings.
+    proj = (d.get("workspace") or {}).get("project_dir") or d.get("cwd") or "."
+    home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    for f in (os.path.join(proj, ".claude", "settings.local.json"), os.path.join(proj, ".claude", "settings.json"),
+              os.path.join(home, "settings.json")):
+        try:
+            with open(f) as fh:
+                sl = json.load(fh).get("statusLine")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(sl, dict) and sl.get("type") == "command" and sl.get("command") \
+                and "--statusline" not in sl["command"]:
+            try:
+                sys.stdout.write(subprocess.run(sl["command"], shell=True, input=raw, capture_output=True,
+                                                text=True, timeout=10, cwd=d.get("cwd") or None).stdout)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            return
+
+
 if len(sys.argv) > 1 and sys.argv[1] == "--hook":
     hook()
+    sys.exit(0)
+if len(sys.argv) > 1 and sys.argv[1] == "--statusline":
+    statusline()
     sys.exit(0)
 
 gi.require_version("Gtk", "4.0")
@@ -81,9 +119,9 @@ for _p in ("~/.local/bin", "~/.claude/local", "~/.npm-global/bin", "~/bin"):
 os.environ["PATH"] = ":".join(_path)
 SOUND = shutil.which("canberra-gtk-play")
 
-_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(os.path.realpath(__file__))} --hook"
-_h = {"hooks": [{"type": "command", "command": _cmd, "timeout": 10}]}
-HOOKS = json.dumps({"hooks": {
+_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(os.path.realpath(__file__))}"
+_h = {"hooks": [{"type": "command", "command": _cmd + " --hook", "timeout": 10}]}
+HOOKS = json.dumps({"statusLine": {"type": "command", "command": _cmd + " --statusline"}, "hooks": {
     "SessionStart": [_h],
     "UserPromptSubmit": [_h],
     "Stop": [_h],
@@ -124,6 +162,7 @@ vte-terminal { padding: 6px 10px; }
 .tile.current .tile-title { color: @window_fg_color; font-weight: bold; }
 .dot { min-width: 8px; min-height: 8px; border-radius: 4px; background: @warning_color; }
 .dot.finished { background: @success_color; }
+.meter { font-size: .8em; font-feature-settings: "tnum"; }
 .tiles.grid .tile.finished { border-color: @success_color; }
 .tab-row { padding: 6px 4px; }
 .tab-dir { font-size: .8em; color: alpha(@window_fg_color, .6); }
@@ -250,6 +289,7 @@ class Tab:
         self.branch, self.dirty, self.ahead, self.behind, self.git_running = "", False, 0, 0, False
         self.spawned, self.changes = False, None
         self.pending = b""  # typed into the shell once it has started
+        self.ctx, self.size, self.cost = None, None, None
         self.parent, self.agents, self.agent, self.done, self.menu = parent, [], agent, False, None
         self.done_at, self.dead = 0.0, False
 
@@ -301,6 +341,7 @@ class Tab:
         texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
         texts.append(self.row_title)
         texts.append(self.row_dir)
+        self.meter = Gtk.Label(css_classes=["meter", "dim-label"], valign=Gtk.Align.CENTER, visible=False)
         self.pin_icon = Gtk.Image(icon_name="view-pin-symbolic", tooltip_text="Pinned")
         self.grid_check = Gtk.CheckButton(active=in_grid, valign=Gtk.Align.CENTER, tooltip_text="Show in grid")
         self.grid_check.connect("toggled", self.on_grid_check)
@@ -308,7 +349,7 @@ class Tab:
                                     css_classes=["flat", "circular"], tooltip_text="Close tab")
         self.close_btn.connect("clicked", lambda *_: win.close_tab(self))
         rbox = Gtk.Box(spacing=8, css_classes=["tab-row"])
-        for w in (self.swatch, self.status, texts, self.pin_icon, self.grid_check, self.close_btn):
+        for w in (self.swatch, self.status, texts, self.meter, self.pin_icon, self.grid_check, self.close_btn):
             rbox.append(w)
         self.row = Gtk.ListBoxRow(child=rbox)
         self.row.tab = self
@@ -462,6 +503,13 @@ class Tab:
         self.tile_swatch.set_visible(self.color != "none")
         self.pin_icon.set_visible(self.pinned)
         self.close_btn.set_visible(not self.pinned)
+        if isinstance(self.ctx, (int, float)):
+            self.meter.set_label(f"{round(self.ctx)}%")
+            (self.meter.add_css_class if self.ctx >= 80 else self.meter.remove_css_class)("warning")
+            size = f" of {self.size // 1000}k tokens" if isinstance(self.size, int) else ""
+            cost = f"\nAbout ${self.cost:.2f} this session" if isinstance(self.cost, (int, float)) else ""
+            self.meter.set_tooltip_text(f"Context used: {round(self.ctx)}%{size}{cost}")
+        self.meter.set_visible(isinstance(self.ctx, (int, float)))
 
     def refresh_git(self):
         if self.git_running or self.agent:
@@ -775,6 +823,8 @@ class Window(Adw.ApplicationWindow):
         head.pack_start(sidebar_btn)
         head.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=main_menu))
         head.pack_end(self.grid_btn)
+        self.limits = Gtk.Label(css_classes=["meter", "dim-label"], visible=False)  # your plan's usage limits
+        head.pack_end(self.limits)
 
         self.search = Gtk.SearchEntry(placeholder_text="Find in terminal", hexpand=True)
         self.search.connect("search-changed", lambda *_: self.find(None))
@@ -1225,6 +1275,11 @@ class Window(Adw.ApplicationWindow):
                 self.alert(tab, "Stopped: " + (text[:240] or "an error"))
         elif ev == "PreToolUse":
             self.alert(tab, "Question: " + (m.get("text") or "Claude has a question."))
+        elif ev == "Status":
+            tab.ctx, tab.size, tab.cost = m.get("ctx"), m.get("size"), m.get("cost")
+            tab.refresh()
+            if isinstance(m.get("limits"), dict):
+                self.show_limits(m["limits"])
         elif ev == "Notification" and m.get("kind") == "idle_prompt":
             if not any(a.busy for a in tab.agents):
                 tab.set_busy(False)  # waiting on you for a minute; also clears the spinner after Esc (no Stop then)
@@ -1246,6 +1301,21 @@ class Window(Adw.ApplicationWindow):
         n.set_priority(Gio.NotificationPriority.HIGH)
         n.set_default_action_and_target("app.focus-tab", GLib.Variant("s", tab.id))
         self.app.send_notification(tab.id, n)  # the same id replaces this tab's previous notification
+
+    def show_limits(self, limits):
+        parts, tips, top = [], [], 0
+        for key, short in (("five_hour", "5h"), ("seven_day", "7d")):
+            v = limits.get(key) or {}
+            if isinstance(v.get("used_percentage"), (int, float)):
+                parts.append(f"{short} {round(v['used_percentage'])}%")
+                top = max(top, v["used_percentage"])
+                if isinstance(v.get("resets_at"), (int, float)):
+                    when = GLib.DateTime.new_from_unix_local(int(v["resets_at"])).format("%a %H:%M")
+                    tips.append(f"{short} limit: {round(v['used_percentage'])}% used, resets {when}")
+        self.limits.set_label("  ·  ".join(parts))
+        self.limits.set_tooltip_text("\n".join(tips) or None)
+        self.limits.set_visible(bool(parts))
+        (self.limits.add_css_class if top >= 80 else self.limits.remove_css_class)("warning")
 
     def update_badge(self):
         """Number of tabs waiting for you, shown on the dock icon (Ubuntu Dock / Dash to Dock / Plank)."""
