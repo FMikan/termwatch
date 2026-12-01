@@ -32,8 +32,9 @@ def hook():
             "tab": os.environ.get("CLAUDE_VIEW_TAB", ""),
             "event": d.get("hook_event_name", ""),
             "kind": d.get("notification_type", ""),
-            "text": q[0].get("question") or d.get("message") or d.get("error_details")
-            or str(d.get("error") or "").replace("_", " "),
+            "text": q[0].get("question") or d.get("message") or d.get("last_assistant_message")
+            or d.get("error_details") or str(d.get("error") or "").replace("_", " "),
+            "error": str(d.get("error") or ""),
             "session": d.get("session_id", ""),
             "source": d.get("source", ""),
             "cwd": d.get("cwd", ""),
@@ -122,6 +123,8 @@ vte-terminal { padding: 6px 10px; }
 .tile-title { padding: 4px 10px; font-size: .85em; color: alpha(@window_fg_color, .7); }
 .tile.current .tile-title { color: @window_fg_color; font-weight: bold; }
 .dot { min-width: 8px; min-height: 8px; border-radius: 4px; background: @warning_color; }
+.dot.finished { background: @success_color; }
+.tiles.grid .tile.finished { border-color: @success_color; }
 .tab-row { padding: 6px 4px; }
 .tab-dir { font-size: .8em; color: alpha(@window_fg_color, .6); }
 .swatch { min-width: 10px; min-height: 10px; border-radius: 3px; }
@@ -242,7 +245,8 @@ class Tab:
         self.id = str(Tab._ids)
         self.win, self.cwd, self.kind, self.session, self.args = win, cwd, kind, session, list(args)
         self.name, self.color, self.pinned, self.in_grid = name, color, pinned, in_grid
-        self.pid, self.title, self.busy, self.attn, self.last_sound = None, "", False, False, 0.0
+        # attn: "" | "ask" (Claude is blocked on you) | "done" (finished, your turn)
+        self.pid, self.title, self.busy, self.attn, self.last_sound = None, "", False, "", 0.0
         self.branch, self.dirty, self.git_running = "", False, False
         self.parent, self.agents, self.agent, self.done, self.menu = parent, [], agent, False, None
         self.done_at, self.dead = 0.0, False
@@ -287,7 +291,8 @@ class Tab:
         self.status = Gtk.Stack(hhomogeneous=True, vhomogeneous=True, valign=Gtk.Align.CENTER)
         self.status.add_named(Gtk.Box(width_request=16), "idle")
         self.status.add_named(Gtk.Spinner(spinning=True), "busy")
-        self.status.add_named(Gtk.Box(css_classes=["dot"], halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER), "attn")
+        self.dot = Gtk.Box(css_classes=["dot"], halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        self.status.add_named(self.dot, "attn")
         self.status.add_named(Gtk.Label(label="✓", css_classes=["dim-label"]), "done")
         self.row_title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
         self.row_dir = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.START, css_classes=["tab-dir"])
@@ -428,9 +433,13 @@ class Tab:
             sub += f"  ·  {self.branch}{'*' if self.dirty else ''}"
         self.row_dir.set_label(sub)
         self.row_dir.set_tooltip_text(sub + ("\n* = uncommitted changes" if self.dirty else ""))
-        self.status.set_visible_child_name(
-            "attn" if self.attn else "busy" if self.busy else "done" if self.done else "idle")
-        (self.box.add_css_class if self.attn else self.box.remove_css_class)("attn")
+        state = "attn" if self.attn else "busy" if self.busy else "done" if self.done else "idle"
+        self.status.set_visible_child_name(state)
+        self.status.set_tooltip_text({"attn": "Needs you" if self.attn == "ask" else "Finished, your turn",
+                                      "busy": "Working", "done": "Done", "idle": None}[state])
+        self.dot.set_css_classes(["dot"] + ["finished"] * (self.attn == "done"))
+        (self.box.add_css_class if self.attn == "ask" else self.box.remove_css_class)("attn")
+        (self.box.add_css_class if self.attn == "done" else self.box.remove_css_class)("finished")
         for sw in (self.swatch, self.tile_swatch):
             sw.set_css_classes(["swatch", f"c-{self.color}"])  # c-none is transparent, so rows stay aligned
         self.tile_swatch.set_visible(self.color != "none")
@@ -549,6 +558,7 @@ class Tab:
         self.attn = attn
         self.refresh()
         self.win.update_badge()
+        self.win.update_title()
 
     def set_name(self, name):
         self.name = name
@@ -697,8 +707,7 @@ class Window(Adw.ApplicationWindow):
         self.toasts = Adw.ToastOverlay(child=self.split)
         self.set_content(self.toasts)
         self.connect("close-request", self.on_close_request)
-        self.connect("notify::is-active",
-                     lambda *_: self.is_active() and self.current and (self.current.parent or self.current).set_attn(False))
+        self.connect("notify::is-active", self.on_active)
         Adw.StyleManager.get_default().connect("notify::dark", lambda *_: [t.recolor() for t in self.flat()])
         GLib.timeout_add_seconds(5, self.poll_git)
 
@@ -773,7 +782,7 @@ class Window(Adw.ApplicationWindow):
     def select(self, tab):
         self.current = tab
         root = tab.parent or tab  # an agent pane shows next to its main tab
-        root.set_attn(False)
+        root.set_attn("")
         self.app.withdraw_notification(root.id)
         if self.listbox.get_selected_row() is not tab.row:
             self.listbox.select_row(tab.row)
@@ -899,12 +908,14 @@ class Window(Adw.ApplicationWindow):
     def update_title(self):
         if not self.current:
             return
+        waiting = sum(bool(t.attn) for t in self.tabs)
+        more = f"  ·  {waiting} waiting (Ctrl+Shift+A)" if waiting else ""
         if self.grid_mode:
             self.wtitle.set_title(f"Grid  ·  {self.shown} of {len(self.flat())}")
-            self.wtitle.set_subtitle(self.current.label)
+            self.wtitle.set_subtitle(self.current.label + more)
         else:
             self.wtitle.set_title(self.current.label)
-            self.wtitle.set_subtitle(self.current.row_dir.get_label())
+            self.wtitle.set_subtitle(self.current.row_dir.get_label() + more)
 
     def set_grid(self, on):
         self.grid_mode = on
@@ -919,6 +930,22 @@ class Window(Adw.ApplicationWindow):
         flat = self.flat()
         if flat:
             self.select(flat[(flat.index(self.current) + step) % len(flat)])
+
+    def next_waiting(self):
+        """The next tab that waits for you, blocked ones (question, permission) before finished ones."""
+        i = self.tabs.index(self.current.parent or self.current) if self.current else -1
+        ring = self.tabs[i + 1:] + self.tabs[:i + 1]
+        tab = next((t for t in ring if t.attn == "ask"), None) or next((t for t in ring if t.attn), None)
+        if tab:
+            self.select(tab)
+        else:
+            self.toast("No tab is waiting for you.")
+
+    def on_active(self, *_):
+        if self.is_active():
+            if self.current:
+                root = self.current.parent or self.current
+                root.set_attn("")
 
     def poll_git(self):
         for t in self.tabs:
@@ -1010,8 +1037,13 @@ class Window(Adw.ApplicationWindow):
                 if a.busy:
                     a.finish()  # nothing runs any more, even if its SubagentStop got lost (Esc)
             tab.set_busy(False)
-            self.alert(tab, "Finished and waiting for you." if ev == "Stop" else
-                       "Stopped: " + (m.get("text") or "an error"))
+            text = " ".join((m.get("text") or "").split())
+            if ev == "Stop":
+                self.alert(tab, text[:240] or "Finished and waiting for you.", "done")
+            elif m.get("error") == "authentication_failed":
+                self.alert(tab, "Signed out. Run /login in this tab.")
+            else:
+                self.alert(tab, "Stopped: " + (text[:240] or "an error"))
         elif ev == "PreToolUse":
             self.alert(tab, "Question: " + (m.get("text") or "Claude has a question."))
         elif ev == "Notification" and m.get("kind") == "idle_prompt":
@@ -1020,11 +1052,11 @@ class Window(Adw.ApplicationWindow):
         elif ev == "Notification" and m.get("kind") in NEEDS_YOU:
             self.alert(tab, m.get("text") or "Claude needs your attention.")
 
-    def alert(self, tab, text):
+    def alert(self, tab, text, level="ask"):
         cur = self.current
         if self.is_active() and cur and tab in (cur, cur.parent):
             return
-        tab.set_attn(True)
+        tab.set_attn(level)
         if self.app.sound_on() and SOUND and banners_on() and time.monotonic() - tab.last_sound > 2:
             tab.last_sound = time.monotonic()
             subprocess.Popen([SOUND, "-i", "message-new-instant"], stderr=subprocess.DEVNULL)
@@ -1038,7 +1070,7 @@ class Window(Adw.ApplicationWindow):
 
     def update_badge(self):
         """Number of tabs waiting for you, shown on the dock icon (Ubuntu Dock / Dash to Dock / Plank)."""
-        n = sum(t.attn for t in self.tabs)
+        n = sum(bool(t.attn) for t in self.tabs)
         if n == self.badge:
             return
         self.badge = n
@@ -1142,6 +1174,7 @@ class App(Adw.Application):
             "grid": (lambda: w().find(True) if in_find() else w().set_grid(not w().grid_mode), ["<Ctrl><Shift>g"]),
             "sidebar": (lambda: w().split.set_show_sidebar(not w().split.get_show_sidebar()), ["F9"]),
             "next": (lambda: w().cycle(1), ["<Ctrl>Page_Down"]),
+            "next-waiting": (lambda: w().next_waiting(), ["<Ctrl><Shift>a"]),
             "prev": (lambda: w().cycle(-1), ["<Ctrl>Page_Up"]),
             "search": (lambda: (w().search_bar.set_search_mode(True), w().search.grab_focus()), ["<Ctrl><Shift>f"]),
             "copy": (lambda: w().get_focus().activate_action("clipboard.copy", None) if in_find()
@@ -1262,6 +1295,7 @@ class App(Adw.Application):
                 ("Resume a conversation", "<Ctrl><Shift>r"), ("Plain terminal", "<Ctrl><Shift>n"),
                 ("Close tab", "<Ctrl><Shift>w"), ("Grid / tabs", "<Ctrl><Shift>g"), ("Sidebar", "F9"),
                 ("Next / previous tab", "<Ctrl>Page_Down <Ctrl>Page_Up"), ("Jump to tab 1–9", "<Alt>1...9"),
+                ("Next tab waiting for you", "<Ctrl><Shift>a"),
                 ("Find in terminal", "<Ctrl><Shift>f"), ("Copy / paste", "<Ctrl><Shift>c <Ctrl><Shift>v"),
                 ("Newline in a Claude message", "<Shift>Return"), ("Zoom", "<Ctrl>plus <Ctrl>minus <Ctrl>0"),
                 ("Preferences", "<Ctrl>comma")]
