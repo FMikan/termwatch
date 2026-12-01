@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="data/io.github.fmikan.ClaudeView.svg" width="88" alt="">
+  <img src="data/io.github.fmikan.Termwatch.svg" width="88" alt="">
 </p>
 
-<h1 align="center">Claude View</h1>
+<h1 align="center">Termwatch</h1>
 
 <p align="center">
   <b>Run many Claude Code sessions on Linux, and always know which one needs you.</b><br>
@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/FMikan/Claude-view/releases/latest"><img src="https://img.shields.io/github/v/release/FMikan/Claude-view" alt="Latest release"></a>
+  <a href="https://github.com/FMikan/termwatch/releases/latest"><img src="https://img.shields.io/github/v/release/FMikan/termwatch" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/platform-Linux-informational" alt="Linux">
   <img src="https://img.shields.io/badge/GTK-4%20%2B%20libadwaita-4a86cf" alt="GTK 4 and libadwaita">
@@ -23,13 +23,13 @@
   <a href="#faq">FAQ</a>
 </p>
 
-![Claude View: three Claude Code sessions working on the same task in parallel git worktrees, side by side in the grid](docs/demo.gif)
+![Termwatch: three Claude Code sessions working on the same task in parallel git worktrees, side by side in the grid](docs/demo.gif)
 
 ## Why
 
 Claude Code is at its best with several sessions at once: one refactoring, one writing tests, one chasing a bug in its own worktree. In a regular terminal you keep cycling through tabs to find the one that is stuck on a question, and you can't see what its subagents are doing.
 
-Claude View puts every session in one window, shows which ones are working, waiting or done, streams each subagent into its own pane, and taps you on the shoulder when a session needs you. Every tab runs the real `claude` CLI with your own account. Nothing is proxied or re-implemented.
+Termwatch puts every session in one window, shows which ones are working, waiting or done, streams each subagent into its own pane, and taps you on the shoulder when a session needs you. Every tab runs the real `claude` CLI with your own account. Nothing is proxied or re-implemented.
 
 ## Features
 
@@ -83,27 +83,27 @@ Claude View puts every session in one window, shows which ones are working, wait
 
 ### Ubuntu 24.04+, Debian 13+, Linux Mint 22+, Pop!_OS 24.04+
 
-Download the `.deb` from [Releases](https://github.com/FMikan/Claude-view/releases) and install it:
+Download the `.deb` from [Releases](https://github.com/FMikan/termwatch/releases) and install it:
 
 ```sh
-sudo apt install ./claude-view_*_all.deb
+sudo apt install ./termwatch_*_all.deb
 ```
 
 ### Fedora
 
 ```sh
 sudo dnf install python3-gobject gtk4 libadwaita vte291-gtk4
-git clone https://github.com/FMikan/Claude-view && cd Claude-view && ./install-desktop.sh
+git clone https://github.com/FMikan/termwatch && cd termwatch && ./install-desktop.sh
 ```
 
 ### Arch
 
 ```sh
 sudo pacman -S python-gobject gtk4 libadwaita vte4
-git clone https://github.com/FMikan/Claude-view && cd Claude-view && ./install-desktop.sh
+git clone https://github.com/FMikan/termwatch && cd termwatch && ./install-desktop.sh
 ```
 
-On Fedora and Arch, `install-desktop.sh` adds Claude View to the app menu (in `~/.local/share`). GNOME only shows notifications from apps that have a menu entry, so run it once even if you start Claude View from the terminal.
+On Fedora and Arch, `install-desktop.sh` adds Termwatch to the app menu (in `~/.local/share`). GNOME only shows notifications from apps that have a menu entry, so run it once even if you start Termwatch from the terminal.
 
 ### Claude Code
 
@@ -142,42 +142,45 @@ The first time you open a tab, run `/login` in it and sign in with your Claude a
 - Right-click a tab to rename, pin or color it, and drag it to reorder.
 - `+` asks which folder to open Claude in. The arrow next to it opens a session in the same folder, in a new git worktree, from a past conversation, or as a plain shell.
 - `Ctrl+V` goes straight to Claude, so pasting images from the clipboard still works.
-- `claude-view ~/project-a ~/project-b` skips the start screen and opens a Claude tab in each folder, next to last time's tabs.
+- `termwatch ~/project-a ~/project-b` skips the start screen and opens a Claude tab in each folder, next to last time's tabs.
 - If `claude` fails (for example, a conversation that can no longer be resumed), the tab stays open with the error. Press Enter to start it again.
 
 ## How it works
 
-Claude View is a single Python file on top of GTK 4, libadwaita and VTE.
+Termwatch is a single Python file on top of GTK 4, libadwaita and VTE.
 
 ```
-claude (in a tab) ──hook──▶ claude-view --hook ──D-Bus──▶ Claude View ──▶ tab status, notification, agent pane
+claude (in a tab) ──hook──▶ termwatch --hook ──D-Bus──▶ Termwatch ──▶ tab status, notification, agent pane
 ```
 
 - Each Claude tab is started as `claude --settings '<hooks>'`.
-- The hooks call `claude-view --hook`, which forwards the event over D-Bus to the running app:
+- The hooks call `termwatch --hook`, which forwards the event over D-Bus to the running app:
   - `UserPromptSubmit`, `Stop`, `StopFailure`, `Notification` and `PreToolUse` for `AskUserQuestion` drive the tab status and notifications.
   - `SessionStart` tracks the session folder.
   - `SubagentStart` and `SubagentStop` open and close agent panes.
   - `PermissionRequest` puts Allow / Deny on the notification. The hook itself never answers, so the terminal dialog works as usual. A button presses `1` or `Esc` in the tab only if three things hold: the notification's one-time token is still valid (it expires as soon as you look at the tab or the conversation moves on), the permission dialog is on screen, and it shows the same command or file. Otherwise the button just opens the tab.
-- The status line command (`claude-view --statusline`) passes context use and usage limits to the app, then runs your own status line from your settings and prints its output, so it looks the same as before.
+- The status line command (`termwatch --statusline`) passes context use and usage limits to the app, then runs your own status line from your settings and prints its output, so it looks the same as before.
 - Agent panes follow the transcript that Claude Code writes for every subagent (`~/.claude/projects/…/subagents/agent-<id>.jsonl`).
 - Your `~/.claude/settings.json` is never modified.
 
-State (tabs, grid, font, theme, sound) lives in `~/.config/claude-view/state.json`.
+State (tabs, grid, font, theme, sound) lives in `~/.config/termwatch/state.json`.
 
 ## FAQ
 
 **Does anything get sent anywhere?**
-No. Claude View has no network code of its own. Each tab runs the official `claude` CLI, and Claude View only listens to its hook events over local D-Bus and reads the transcripts Claude Code already writes on your machine.
+No. Termwatch has no network code of its own. Each tab runs the official `claude` CLI, and Termwatch only listens to its hook events over local D-Bus and reads the transcripts Claude Code already writes on your machine.
 
 **Does it change my Claude Code settings?**
-No. The hooks and the status line are passed to each session it starts with `--settings`. Your `~/.claude/settings.json` is never touched, and your own status line still shows: Claude View runs it for you.
+No. The hooks and the status line are passed to each session it starts with `--settings`. Your `~/.claude/settings.json` is never touched, and your own status line still shows: Termwatch runs it for you.
+
+**Why the new name?**
+It was called Claude View until 0.5.0. Anthropic doesn't allow its product names in the names of other products, so it is Termwatch now. Installing the 0.5.0 package replaces the old one, and your tabs carry over.
 
 **API key, Bedrock or Vertex?**
 Whatever your `claude` is set up to use. It is the same CLI.
 
 **Can I keep using `claude` in my normal terminal?**
-Yes. Only the sessions Claude View starts get its hooks.
+Yes. Only the sessions Termwatch starts get its hooks.
 
 **macOS or Windows?**
 No. It is built on GTK 4, VTE and D-Bus, and runs on Linux desktops (X11 or Wayland).
@@ -190,9 +193,9 @@ A recent one. 0.4.0 is tested with Claude Code 2.1.333. Panes, notifications and
 Bug reports, ideas and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to run it from source and how the single file is laid out.
 
 ```sh
-./claude-view            # run from source
+./termwatch              # run from source
 python3 smoke_test.py    # walks through tabs, grid, hooks, agent panes and state (needs a desktop session)
-./build-deb.sh           # builds dist/claude-view_<version>_all.deb
+./build-deb.sh           # builds dist/termwatch_<version>_all.deb
 ```
 
 Pushing a `v*` tag builds the `.deb` and publishes a GitHub release.
@@ -208,4 +211,4 @@ Pushing a `v*` tag builds the `.deb` and publishes a GitHub release.
 
 [MIT](LICENSE)
 
-Claude View is an independent project. It is not affiliated with or endorsed by Anthropic. Claude and Claude Code are trademarks of Anthropic.
+Termwatch is an independent project. It is not affiliated with or endorsed by Anthropic. Claude and Claude Code are trademarks of Anthropic.
