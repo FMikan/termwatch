@@ -689,6 +689,7 @@ class Window(Adw.ApplicationWindow):
                                          tooltip_text="All tabs on one screen (Ctrl+Shift+G)")
         self.grid_btn.connect("toggled", lambda b: self.set_grid(b.get_active()))
         main_menu = Gio.Menu()
+        main_menu.append("Find a tab or conversation", "app.switcher")
         main_menu.append("Find in terminal", "app.search")
         main_menu.append("Preferences", "app.prefs")
         main_menu.append("Keyboard shortcuts", "app.shortcuts")
@@ -996,6 +997,62 @@ class Window(Adw.ApplicationWindow):
     def toast(self, text):
         self.toasts.add_toast(Adw.Toast(title=text, use_markup=False))
 
+    # --- quick switcher ---
+    def switcher(self):
+        """Jump to an open tab, or resume a recent conversation, by typing part of its name."""
+        items = []
+        for t in sorted(self.tabs, key=lambda t: (t.attn != "ask", not t.attn)):  # waiting tabs first
+            state = {"ask": "needs you", "done": "finished"}.get(t.attn) or ("working" if t.busy else "open tab")
+            items.append((t.label, f"{tilde(t.dir)}  ·  {state}", lambda t=t: t in self.tabs and self.select(t)))
+        open_ids = {t.session for t in self.tabs}
+        for s in recent_sessions(40):
+            if s["id"] not in open_ids:
+                items.append((s["title"], f"{tilde(s['cwd'])}  ·  {ago(s['mtime'])}",
+                              lambda s=s: self.add_tab(s["cwd"], session=s["id"])))
+        lst = Gtk.ListBox(css_classes=["navigation-sidebar"])
+        rows = []
+        for title, sub, go in items:
+            r = Adw.ActionRow(title=title, subtitle=sub, use_markup=False, activatable=True,
+                              title_lines=1, subtitle_lines=1)
+            r.key, r.go = f"{title} {sub}".lower(), go
+            lst.append(r)
+            rows.append(r)
+        entry = Gtk.SearchEntry(placeholder_text="Type part of a tab or conversation name")
+        visible = lambda: [r for r in rows if entry.get_text().lower() in r.key]  # noqa: E731
+        lst.set_filter_func(lambda r: r in visible())
+        d = Adw.Dialog(title="Switch to", content_width=560, content_height=520)
+
+        def go(r):
+            d.close()
+            r.go()
+
+        def refilter(*_):
+            lst.invalidate_filter()
+            lst.select_row((visible() or [None])[0])
+
+        def down(ctl, keyval, *_):
+            if keyval == Gdk.KEY_Down and visible():
+                visible()[0].grab_focus()  # the list takes over the arrow keys from here
+                return True
+            return False
+        entry.connect("search-changed", refilter)
+        entry.connect("stop-search", lambda *_: d.close())
+        entry.connect("activate", lambda *_: (r := lst.get_selected_row()) and r in visible() and go(r))
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", down)
+        entry.add_controller(keys)
+        lst.connect("row-activated", lambda _, r: go(r))
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=12, margin_end=12, margin_bottom=12)
+        box.append(entry)
+        box.append(Gtk.ScrolledWindow(child=lst, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER))
+        entry.set_key_capture_widget(box)  # typing while the list has focus still filters
+        view = Adw.ToolbarView(content=box)
+        view.add_top_bar(Adw.HeaderBar())
+        d.set_child(view)
+        d.set_focus(entry)
+        refilter()
+        d.present(self)
+
     # --- search ---
     def find(self, older):
         if not self.current:
@@ -1219,6 +1276,7 @@ class App(Adw.Application):
             "sidebar": (lambda: w().split.set_show_sidebar(not w().split.get_show_sidebar()), ["F9"]),
             "next": (lambda: w().cycle(1), ["<Ctrl>Page_Down"]),
             "next-waiting": (lambda: w().next_waiting(), ["<Ctrl><Shift>a"]),
+            "switcher": (lambda: w().switcher(), ["<Ctrl><Shift>k"]),
             "prev": (lambda: w().cycle(-1), ["<Ctrl>Page_Up"]),
             "search": (lambda: (w().search_bar.set_search_mode(True), w().search.grab_focus()), ["<Ctrl><Shift>f"]),
             "copy": (lambda: w().get_focus().activate_action("clipboard.copy", None) if in_find()
@@ -1339,7 +1397,7 @@ class App(Adw.Application):
                 ("Resume a conversation", "<Ctrl><Shift>r"), ("Plain terminal", "<Ctrl><Shift>n"),
                 ("Close tab", "<Ctrl><Shift>w"), ("Grid / tabs", "<Ctrl><Shift>g"), ("Sidebar", "F9"),
                 ("Next / previous tab", "<Ctrl>Page_Down <Ctrl>Page_Up"), ("Jump to tab 1–9", "<Alt>1...9"),
-                ("Next tab waiting for you", "<Ctrl><Shift>a"),
+                ("Next tab waiting for you", "<Ctrl><Shift>a"), ("Find a tab or conversation", "<Ctrl><Shift>k"),
                 ("Find in terminal", "<Ctrl><Shift>f"), ("Copy / paste", "<Ctrl><Shift>c <Ctrl><Shift>v"),
                 ("Newline in a Claude message", "<Shift>Return"), ("Zoom", "<Ctrl>plus <Ctrl>minus <Ctrl>0"),
                 ("Preferences", "<Ctrl>comma")]
