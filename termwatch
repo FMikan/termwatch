@@ -171,6 +171,7 @@ CSS = """
 vte-terminal { padding: 6px 10px; }
 .tiles paned > separator { min-width: 6px; min-height: 6px; background: none; }
 .tiles.grid .tile { border: 1px solid alpha(@window_fg_color, .14); border-radius: 10px; }
+.tiles.grid .tile.agent { border-color: alpha(@window_fg_color, .3); }
 .tiles.grid .tile.current { border-color: @accent_bg_color; }
 .tiles.grid .tile.attn { border-color: @warning_color; }
 .tile-title { padding: 4px 10px; font-size: .85em; color: alpha(@window_fg_color, .7); }
@@ -463,7 +464,7 @@ class Tab:
         inner = Gtk.Box()
         inner.append(t)
         inner.append(Gtk.Scrollbar(orientation=Gtk.Orientation.VERTICAL, adjustment=t.get_vadjustment()))
-        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["tile"], overflow=Gtk.Overflow.HIDDEN)
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["tile", "agent"] if parent else ["tile"], overflow=Gtk.Overflow.HIDDEN)
         self.box.append(self.tile_head)
         self.box.append(inner)
 
