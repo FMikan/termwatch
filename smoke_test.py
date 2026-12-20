@@ -554,6 +554,18 @@ def check():
             w.usage = {"five_hour": {"used_percentage": 93, "resets_at": time.time() - 1}}  # it reset since
             w.update_stats()
             assert wait(lambda: len(sent) == 6) and opened(sent[-1])["body"] == "It reset: you have all of it again."
+            # Context: one when a tab passes 85%, none while it stays there, one more once it was compacted.
+            w.on_hook({"tab": a.id, "event": "Status", "ctx": 86.4})
+            assert wait(lambda: len(sent) == 7) and opened(sent[-1])["tab"] == a.id
+            assert opened(sent[-1])["body"] == "Context is 86% full. Open the tab to compact it."
+            assert next(t for t in json.loads(http("/api/state", cookie=me)[2])["tabs"] if t["id"] == a.id)["full"]
+            w.remote.seen = 0  # asking for the tab list is what the open page does
+            w.on_hook({"tab": a.id, "event": "Status", "ctx": 91})
+            time.sleep(.3)
+            assert len(sent) == 7
+            w.on_hook({"tab": a.id, "event": "Status", "ctx": 12})
+            w.on_hook({"tab": a.id, "event": "Status", "ctx": 88})
+            assert wait(lambda: len(sent) == 8) and a.full
             del w.remote.away
             w.remote.cfg["away"] = False
             status[0] = 410  # the phone unsubscribed

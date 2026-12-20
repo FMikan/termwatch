@@ -1036,6 +1036,7 @@ KEYS = {"esc": b"\x1b", "enter": b"\r", "up": b"\x1b[A", "down": b"\x1b[B", "lef
 CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; frame-ancestors 'none'"
 PHOTOS = os.path.join(GLib.get_user_cache_dir(), "termwatch", "photos")  # pictures sent from the phone, for a week
 AWAY = 120  # seconds without keys or mouse before notifications that wait for you to leave go out
+FULL = 85  # % of the context window: the phone tells you, and offers to compact
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # what a repo without commits is compared with
 PWA_MANIFEST = json.dumps({"name": "Termwatch", "short_name": "Termwatch", "start_url": "/", "scope": "/",
                            "display": "standalone", "background_color": "#191918", "theme_color": "#191918",
@@ -1230,10 +1231,12 @@ input[type="checkbox"] { margin: 0; accent-color: var(--green); }  /* iOS draws 
 #tab-state:not(:empty) + .where span:first-child::before { content: "\\00b7"; padding: 0 6px; }
 #close { color: var(--red); font-weight: 500; }
 #views { margin: 0 var(--s4) var(--s2); }
-#ask { margin: 0 var(--s4) var(--s2); padding: var(--s3) var(--s4); border-radius: 22px;
+#ask, #full { margin: 0 var(--s4) var(--s2); padding: var(--s3) var(--s4); border-radius: 22px;
   background: color-mix(in srgb, var(--orange) 14%, var(--cell)); }
-#ask p { font-size: 15px; line-height: 20px; white-space: pre-line; }
+#ask p, #full p { font-size: 15px; line-height: 20px; white-space: pre-line; }
+#full { display: flex; align-items: center; gap: var(--s3); }
 .resume { min-height: 64px; padding-block: 10px; }
+.side .full { color: var(--orange); font-weight: 600; }
 #ask .perm { padding: var(--s3) 0 0; }
 #scroll { flex: 1; overflow-y: auto; padding: var(--s3) var(--s4); }
 #earlier { display: block; min-height: 36px; margin: 0 auto var(--s3); background: none; color: var(--blue); font-size: 15px; }
@@ -1498,6 +1501,10 @@ input[type="checkbox"] { margin: 0; accent-color: var(--green); }  /* iOS draws 
     <p id="ask-text"></p>
     <div class="perm" id="answer"><button id="deny">Deny</button><button id="allow" class="prominent">Allow</button></div>
   </section>
+  <section id="full" hidden>
+    <p id="full-text" class="grow"></p>
+    <button id="compact" class="prominent">Compact</button>
+  </section>
   <div id="scroll">
     <button id="earlier" hidden>Show earlier messages</button><div id="log"></div><pre id="screen"></pre>
     <div id="changes" hidden></div>
@@ -1685,7 +1692,7 @@ function row(t, agent) {
       side.append(el("span", `chip m-${fam}`, t.model));
     }
     if (typeof t.ctx === "number") {
-      const ctx = el("span", "", `${Math.round(t.ctx)}%`);
+      const ctx = el("span", t.full ? "full" : "", `${Math.round(t.ctx)}%`);
       ctx.setAttribute("aria-label", `Context ${Math.round(t.ctx)}% used`);
       side.append(ctx);
     }
@@ -1751,6 +1758,10 @@ function renderTab() {
   $("ask").hidden = !t.perm && t.status !== "ask";
   $("ask-text").textContent = t.note;
   $("answer").hidden = !t.perm;
+  $("full").hidden = !t.full || t.kind !== "claude" || !$("ask").hidden;
+  $("full-text").textContent = `Context is ${Math.round(t.ctx)}% full.`
+    + (t.status === "busy" ? " You can compact it once Claude finishes." : " Compacting sums up the conversation so far.");
+  $("compact").disabled = t.status === "busy";
   const v = viewOf(t), [chat, , changes] = $("views").children;
   chat.hidden = t.kind === "shell";
   changes.hidden = t.kind === "agent" || !t.branch;
@@ -2156,6 +2167,7 @@ $("new-form").onsubmit = async (e) => {
   }
 };
 $("back").onclick = () => (history.state && history.state.tab ? history.back() : back());
+$("compact").onclick = () => act("/api/send", {tab, text: "/compact"});
 window.onpopstate = () => {
   const s = history.state || {};
   if (s.tab) openTab(s.tab, false);
@@ -3040,6 +3052,13 @@ class Remote:
             if self.cfg.get("limits") is not False:
                 self.push("limit-" + key, name, text, "", lambda k=key, at=warned.get(key): warned.get(k) == at)
 
+    def check_context(self, tab):
+        """A notification when a tab's context passes FULL%: once, until it drops below again (it was compacted)."""
+        was, tab.full = tab.full, isinstance(tab.ctx, (int, float)) and tab.ctx >= FULL
+        if tab.full and not was and not tab.muted:
+            self.push("ctx-" + tab.id, tab.label[:80], f"Context is {round(tab.ctx)}% full. Open the tab to compact it.",
+                      tab.id, lambda: tab in self.win.tabs and not tab.muted and tab.full)
+
     def push(self, key, title, body, tab="", still=lambda: True):
         """Tell the phones that turned notifications on. Held back while you are at the computer (unless you said
         always) and in quiet hours, until you leave or they end, as long as still() holds. A newer one with the same
@@ -3176,7 +3195,7 @@ class Remote:
             return t.need or ("busy" if t.busy else "done" if t.done else "")
         tabs = [{"id": t.id, "label": t.label, "kind": t.kind, "dir": tilde(t.dir), "branch": t.branch + "*" * t.dirty,
                  "status": status(t), "note": t.note if t.need else "", "perm": t.perm, "model": t.model, "ctx": t.ctx,
-                 "muted": t.muted,
+                 "muted": t.muted, "full": t.full,
                  "agents": [{"id": a.id, "label": a.label, "type": a.agent["type"], "status": status(a)}
                             for a in t.agents]} for t in w.tabs]
         limits = [{"name": short, "title": name, "used": used, "resets": resets(at)}
@@ -3511,6 +3530,7 @@ class Tab:
         self.need = ""  # ask or done, for the phone, until Claude moves on or you answer; also on the tab you look at
         self.transcript = ""  # the conversation's JSONL, from the hooks; the phone reads it
         self.muted = False  # no notifications on the phone for this tab
+        self.full = False  # its context passed FULL% (and the phones were told)
         self.vt = Screen(40, 160) if agent else Screen()  # what the tab shows, for the phone, drawn or not
         self.vt.cursor = not agent  # nothing is typed into an agent's view
 
@@ -4569,6 +4589,7 @@ class Window(Adw.ApplicationWindow):
             pass  # the PermissionRequest notification (with Allow/Deny) already covers this prompt
         elif ev == "Status":
             tab.ctx, tab.size, tab.cost = m.get("ctx"), m.get("size"), m.get("cost")
+            self.remote.check_context(tab)
             if isinstance(m.get("model"), str) and m["model"]:
                 tab.model = m["model"]
             if isinstance(m.get("limits"), dict):
