@@ -345,7 +345,7 @@ ADW_STYLES = "/org/gnome/Adwaita/styles/"
 # What a GTK theme may set where libadwaita sets nothing: back to GTK's own defaults, fonts aside.
 THEME_RESET = ("* { color: inherit; background: none; border: none; border-radius: 0; box-shadow: none; outline: none; "
                "text-shadow: none; -gtk-icon-shadow: none; opacity: 1; margin: 0; padding: 0; min-width: 0; "
-               "min-height: 0; transition: none; }")
+               "min-height: 0; border-spacing: 0; transition: none; }")
 
 
 def theme_css(theme):
@@ -377,7 +377,7 @@ vte-terminal { padding: 6px 10px; }
 .chip.m-haiku { background: #8FBF6A; } .chip.m-fable { background: #E5675C; }
 .chip.plan { background: @accent_bg_color; color: @accent_fg_color; }
 levelbar.gauge trough { min-height: 6px; padding: 0; border-radius: 3px; background: alpha(@window_fg_color, .12); }
-levelbar.gauge block { min-height: 6px; border-radius: 3px; }
+levelbar.gauge block { min-height: 6px; min-width: 0; border: none; border-radius: 3px; }
 levelbar.gauge block.filled { background: @success_bg_color; }
 levelbar.gauge.warning block.filled { background: @warning_bg_color; }
 levelbar.gauge.error block.filled { background: @error_bg_color; }
@@ -4996,7 +4996,7 @@ class App(Adw.Application):
     def style(self, theme):
         """Termwatch's own look for Light and the blue themes, whatever GTK theme you have; System and Dark keep
         yours. Called after the theme set libadwaita's light or dark style."""
-        reset, base, colors, mine = self.looks
+        reset, base, colors = self.looks
         dark = Adw.StyleManager.get_default().get_dark()
         try:
             defaults = Gio.resources_lookup_data(ADW_STYLES + ("defaults-dark.css" if dark else "defaults-light.css"),
@@ -5011,18 +5011,19 @@ class App(Adw.Application):
         reset.load_from_string(THEME_RESET)
         base.load_from_resource(ADW_STYLES + "base.css")
         colors.load_from_string(defaults + theme_css(theme))
-        mine.load_from_string(CSS)
 
     def do_startup(self):
         Adw.Application.do_startup(self)
+        # Our CSS above ~/.config/gtk-4.0/gtk.css (USER): a full GTK theme there would restyle our own widgets too,
+        # like the limit gauges, which then lose their amber and red.
         css = Gtk.CssProvider()
         css.load_from_string(CSS)
         display = Gdk.Display.get_default()
-        Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-        # Termwatch's own looks, above ~/.config/gtk-4.0/gtk.css (USER): a reset, libadwaita's stylesheet and our
-        # colors, and our CSS again on top, as it is over libadwaita normally. Empty under System and Dark.
-        self.looks = [Gtk.CssProvider() for _ in range(4)]
-        for provider, above in zip(self.looks, (1, 2, 2, 3)):
+        Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_USER + 3)
+        # Termwatch's own looks, between gtk.css and our CSS: a reset, then libadwaita's stylesheet and our colors.
+        # Empty under System and Dark.
+        self.looks = [Gtk.CssProvider() for _ in range(3)]
+        for provider, above in zip(self.looks, (1, 2, 2)):
             Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + above)
         self.term_menu = Gio.Menu()
         self.term_menu.append("Copy", "app.copy")

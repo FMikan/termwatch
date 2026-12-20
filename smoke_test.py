@@ -240,6 +240,15 @@ def check():
     box, bar, pct = w.gauges["five_hour"]
     assert a.meter.get_label() == "42%" and pct.get_label() == "85%" and bar.has_css_class("warning")
     assert "resets in 1h 15m" in box.get_tooltip_text() and not w.gauges["seven_day"][0].get_visible()
+    theme = cv.Gtk.CssProvider()  # a GTK theme in ~/.config/gtk-4.0 that styles level bars must not reach ours
+    theme.load_from_string("levelbar block { min-width: 32px; }")
+    display = cv.Gdk.Display.get_default()
+    cv.Gtk.StyleContext.add_provider_for_display(display, theme, cv.Gtk.STYLE_PROVIDER_PRIORITY_USER)
+    bar.set_value(0.05)
+    filled = bar.get_first_child().get_first_child()  # the trough's filled block
+    wait(lambda: False, 0.5)  # restyled and laid out
+    assert filled.has_css_class("filled") and filled.get_mapped() and filled.get_width() < 32, filled.get_width()
+    cv.Gtk.StyleContext.remove_provider_for_display(display, theme)
     w.select(a)
     assert w.chip.get_label() == "Opus 4.5" and w.chip.has_css_class("m-opus") and w.cost.get_label() == "$1.50"
     assert cv.plan(cv.account()) == "Max · 20x" and cv.limit({"used_percentage": 50, "resets_at": 1}) == (0, 1)
@@ -637,8 +646,8 @@ def check():
     w.find(False)
     w.set_theme("dark-blue")  # libadwaita's dark stylesheet in our colors, over any GTK theme; the terminals too
     assert cv.Adw.StyleManager.get_default().get_dark() and cv.palette(w.theme) is cv.PALETTES["dark-blue"]
-    reset, base, colors, mine = (p.to_string() for p in app.looks)
-    assert "windowcontrols" in base and "rgb(16,27,45)" in colors and ".tile-title" in mine and "inherit" in reset
+    reset, base, colors = (p.to_string() for p in app.looks)
+    assert "windowcontrols" in base and "rgb(16,27,45)" in colors and "inherit" in reset
     w.set_theme("dark")  # yours, GTK theme and all
     assert not any(p.to_string().strip() for p in app.looks)
     w.set_font(Pango.FontDescription.from_string("Monospace 12"))
