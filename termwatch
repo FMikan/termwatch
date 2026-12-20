@@ -41,9 +41,17 @@ def tee():
             except OSError:  # Termwatch went away: the tab keeps working
                 copy = False
 
+    try:
+        mode = termios.tcgetattr(0)  # the tab's terminal settings: CMD's own pty gets them too (IUTF8: UTF-8 Backspace)
+    except termios.error:
+        mode = None
     pid, master = pty.fork()
     if pid == 0:
         try:
+            for sig in (signal.SIGPIPE, signal.SIGXFSZ):  # Python ignores these, and ignored stays ignored after exec
+                signal.signal(sig, signal.SIG_DFL)
+            if mode:
+                termios.tcsetattr(0, termios.TCSANOW, mode)
             os.execvp(sys.argv[2], sys.argv[2:])
         finally:
             os._exit(127)
@@ -57,13 +65,18 @@ def tee():
         except OSError:
             pass
     try:
-        mode = termios.tcgetattr(0)
-        tty.setraw(0, termios.TCSANOW)  # keys go to CMD's own pty as they are (Ctrl+C there); nothing typed is lost
+        if mode:
+            tty.setraw(0, termios.TCSANOW)  # keys go to CMD's own pty as they are (Ctrl+C there); nothing typed is lost
     except termios.error:
         mode = None
     size()  # also tells Termwatch that keys pass through now (see Tab.pump)
     signal.signal(signal.SIGWINCH, size)
     watch = [0, master]
+    try:
+        ended = os.pidfd_open(pid)  # readable once CMD exits, even if a job it left running keeps the pty open
+        watch.append(ended)
+    except (AttributeError, OSError):
+        ended = None  # older kernel: we stop once nothing holds the pty
     try:
         while True:
             ready = select.select(watch, [], [])[0]
@@ -85,6 +98,15 @@ def tee():
                     put(master, data)
                 else:
                     watch.remove(0)
+            if ended in ready:  # what CMD printed last, then we go (and the pty hangs up on what it left running)
+                os.set_blocking(master, False)
+                try:
+                    while data := os.read(master, 65536):
+                        put(1, data)
+                        share(data)
+                except OSError:  # nothing more waiting (EAGAIN), or closed (EIO)
+                    pass
+                break
     finally:
         try:
             if mode:

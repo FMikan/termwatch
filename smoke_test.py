@@ -266,7 +266,14 @@ def check():
     sh.pending = b"echo pending-$((40 + 2))\n"  # how "Open Pull Request" types its command once the shell is up
     assert wait(lambda: "pending-42" in sh.term.get_text_format(cv.Vte.Format.TEXT), 10), \
         "pending input was lost (a blanked screen also stalls the terminals)"
-    w.close_tab(sh)
+    # The tab's program has a pty of its own (termwatch --tee): with the tab's terminal settings, signals as usual,
+    # and the tab closes when the shell exits, even if a job it started still runs.
+    sh.term.feed_child(b"stty -a | grep -o -- '-*iutf8'; yes | head -1; echo piped-$?\n")
+    assert wait(lambda: "piped-0" in sh.term.get_text_format(cv.Vte.Format.TEXT), 10)
+    out = sh.term.get_text_format(cv.Vte.Format.TEXT)
+    assert "Broken pipe" not in out and "\niutf8" in out, out
+    sh.term.feed_child(b"sleep 5 & exit\n")
+    assert wait(lambda: sh not in w.tabs, 10), "the shell exited, its tab stayed"
 
     # Phone access: the page, the password, the tab list, typing into a tab, its screen, Allow, the lockout.
     with socket.socket() as so:
