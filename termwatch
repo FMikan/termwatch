@@ -1208,6 +1208,7 @@ button.row:active, .open:active { background: var(--press); }
   border: 0; text-align: right; font-size: 17px; }
 .row input::placeholder, textarea::placeholder { color: var(--label3); }
 .popup { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 62%; color: var(--label2); }
+.grow:has(+ .popup) { min-width: auto; }  /* a long pick shortens, the row's name stays whole */
 .popup .value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* The whole row opens the picker; the row shows what is picked. */
 .row > select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; font-size: 17px; }
@@ -1297,6 +1298,7 @@ input[type="checkbox"] { margin: 0; accent-color: var(--green); }  /* iOS draws 
 #tab-state.done::before { background: var(--green); }
 #tab-state.busy::before { background: var(--blue); }
 #tab-state:not(:empty) + .where span:first-child::before { content: "\\00b7"; padding: 0 6px; }
+@media (max-width: 340px) { #tab-state:not(:empty) + .where { display: none; } }  /* too narrow for both: only dots were left */
 #close { color: var(--red); font-weight: 500; }
 #views { margin: 0 var(--s4) var(--s2); }
 #ask, #full { margin: 0 var(--s4) var(--s2); padding: var(--s3) var(--s4); border-radius: 22px;
