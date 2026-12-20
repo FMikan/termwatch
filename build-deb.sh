@@ -16,7 +16,7 @@ Version: $V
 Architecture: all
 Maintainer: FMikan <fmikan@users.noreply.github.com>
 Depends: python3 (>= 3.10), python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1 (>= 1.5), gir1.2-vte-3.91
-Recommends: gnome-session-canberra
+Recommends: gnome-session-canberra, python3-cryptography
 Conflicts: claude-view
 Replaces: claude-view
 Section: devel

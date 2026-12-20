@@ -1,12 +1,22 @@
 #!/usr/bin/env python3
 """Smoke test: starts Termwatch with 3 shell tabs and a throwaway config, then walks through the features.
 Needs a graphical session. Run: python3 smoke_test.py"""
+import base64
+import gzip
+import hashlib
+import io
 import json
 import os
+import shlex
+import socket
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 
@@ -23,6 +33,7 @@ with open(os.path.join(cfg, ".claude.json"), "w") as f:
     json.dump({"oauthAccount": {"displayName": "Ada", "emailAddress": "ada@example.com", "organizationType": "claude_max",
                                 "userRateLimitTier": "default_claude_max_20x", "billingType": "stripe_subscription"}}, f)
 os.environ["XDG_CONFIG_HOME"] = cfg  # before GLib is imported, so the real config is untouched
+os.environ["XDG_CACHE_HOME"] = os.path.join(cfg, "cache")  # pictures from the phone too
 os.makedirs(os.path.join(cfg, "claude-view"))  # saved by Claude View, as before the rename: Termwatch must pick it up
 with open(os.path.join(cfg, "claude-view", "state.json"), "w") as f:
     json.dump({"sound": False, "tabs": [{"cwd": ROOT, "kind": "shell"}, {"cwd": "/tmp", "kind": "shell"},
@@ -63,7 +74,39 @@ def descendants(w):
         c = c.get_next_sibling()
 
 
+def check_screen():
+    """The phone's terminal: what Claude Code and shells print, as the phone gets it."""
+    def text(vt):
+        return ["".join(t for t, _ in line) for line in vt.snapshot(100)[0]]
+    vt = cv.Screen(2, 10)
+    vt.feed(b"$ ls\x1b[D")  # the cursor: a block on its cell, the colors swapped
+    assert vt.snapshot(1)[0][0] == [("$ l", cv.PLAIN), ("s", (None, None, cv.INVERSE))], vt.snapshot(1)
+    vt.feed(b"\x1b[?25l")  # hidden, as Claude Code does
+    assert vt.snapshot(1)[0][0] == [("$ ls", cv.PLAIN)]
+    vt = cv.Screen(5, 20)
+    vt.feed(b"\x1b[?25lhello \x1b[31mred\x1b[0m\r\nline2")
+    assert vt.snapshot(10)[0][0][1] == ("red", (1, None, 0))
+    vt.feed(b"\r\n\x1b[2K\x1b[1A\x1b[2K\x1b[G> typing\x1b[K")  # how Claude Code redraws its prompt
+    assert text(vt) == ["hello red", "> typing"], text(vt)
+    vt.feed(b"\r\n" + b"\r\n".join(b"l%d" % i for i in range(10)))
+    assert text(vt)[-1] == "l9" and text(vt)[0] == "hello red" and len(vt.lines) >= 3  # the scrollback
+    vt.feed(b"\r\n\x1b[3")
+    vt.feed(b"2m\xc5")  # a sequence and a character cut between two reads
+    vt.feed(b"\xbe\x1b[0m")
+    assert text(vt)[-1] == "ž" and vt.snapshot(1)[0][0][0][1][0] == 2, text(vt)
+    vt = cv.Screen(3, 10)
+    vt.feed("\x1b[?25lab好cd\r\n".encode() + b"0123456789AB")  # wide characters; a wrapped line, one line again for the phone
+    assert text(vt) == ["ab好cd", "0123456789AB"] and vt.screen[1][2], text(vt)
+    vt.feed(b"\x1b[?1049h\x1b[Hvim\x1b[?1049l\x1b]termwatch;size;4;30\x07")  # full-screen programs, a resize
+    assert text(vt)[-1] == "AB" and (vt.rows, vt.cols) == (4, 30), text(vt)
+    vt = cv.Screen(2, 20)
+    vt.feed(b"\x1b[?25l\x1b[38;2;255;0;0mR\x1b[48;5;196mB\x1b[0;7mI")
+    assert cv.css_runs(vt.snapshot(1)[0][0], "dark") == [["R", "#ff0000", None, 0], ["B", "#ff0000", "#ff0000", 0],
+                                                          ["I", "#191918", "#ECEAE3", 0]]
+
+
 def check():
+    check_screen()
     w = app.win
     assert not w.tabs and w.stack.get_visible_child_name() == "start" and len(w.offer) == 3
     w.restore()  # the start page's "Restore 3 Tabs"
@@ -224,6 +267,319 @@ def check():
     assert wait(lambda: "pending-42" in sh.term.get_text_format(cv.Vte.Format.TEXT), 10), \
         "pending input was lost (a blanked screen also stalls the terminals)"
     w.close_tab(sh)
+
+    # Phone access: the page, the password, the tab list, typing into a tab, its screen, Allow, the lockout.
+    with socket.socket() as so:
+        so.bind(("127.0.0.1", 0))
+        port = so.getsockname()[1]
+    assert w.remote.set(on=True, port=port) is None and not w.remote.server  # no password yet: stays off
+    assert w.remote.set_password("correct horse battery") is None and w.remote.server
+    assert os.stat(cv.REMOTE).st_mode & 0o777 == 0o600
+
+    def http(path, body=None, cookie="", ctype="application/json", extra=None):
+        out = {}
+
+        def go():
+            req = urllib.request.Request(f"http://127.0.0.1:{port}{path}",
+                                         headers={"Content-Type": ctype, "Cookie": cookie, **(extra or {})},
+                                         data=None if body is None else json.dumps(body).encode())
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    out["r"] = r.status, r.headers, r.read()
+            except urllib.error.HTTPError as e:
+                out["r"] = e.code, e.headers, e.read()
+        threading.Thread(target=go).start()  # the server answers through this main loop: don't block it
+        assert wait(lambda: "r" in out, 8), path
+        return out["r"]
+    code, _, page = http("/")
+    assert code == 200 and b'rel="manifest"' in page and http("/icon.png")[0] == 200
+    code, headers, packed = http("/app.js", extra={"Accept-Encoding": "gzip, br"})  # smaller on mobile data
+    assert headers["Content-Encoding"] == "gzip" and b"follow(" in gzip.decompress(packed)
+    assert http("/api/state")[0] == 401 and http("/api/login", {"password": "wrong"})[0] == 401
+    code, headers, _ = http("/api/login", {"password": "correct horse battery"})
+    assert code == 200 and "HttpOnly" in headers["Set-Cookie"]
+    me = headers["Set-Cookie"].split(";")[0]
+    st = json.loads(http("/api/state", cookie=me)[2])
+    assert [t["id"] for t in st["tabs"]] == [t.id for t in w.tabs] and st["limits"][0]["used"] == 85, st
+    assert http("/api/send", {"tab": a.id, "text": "echo phone-$((6 * 7))"}, me)[0] == 200
+    assert wait(lambda: "phone-42" in a.term.get_text_format(cv.Vte.Format.TEXT), 5), "the phone's message was not typed"
+    def term(t, v=""):  # what the phone's Terminal view gets, as plain lines
+        r = json.loads(http(f"/api/term?tab={t.id}&v={v}", cookie=me)[2])
+        return r if r.get("same") else {**r, "text": ["".join(run[0] for run in line) for line in r["lines"]]}
+    scr = term(a)
+    assert any("phone-42" in ln for ln in scr["text"]) and scr["started"], scr
+    assert term(a, scr["v"]) == {"same": True}
+    # Typed straight into the terminal, a few keys at a time, as the phone's keyboard sends them.
+    for keys in ("echo ty", "pex\x7fd-$((5 * 5))", "\r"):
+        assert http("/api/send", {"tab": a.id, "text": keys, "raw": True}, me)[0] == 200
+    assert wait(lambda: "typed-25" in a.term.get_text_format(cv.Vte.Format.TEXT), 5), "raw keys were not typed"
+    assert http("/api/key", {"tab": a.id, "key": "left"}, me)[0] == 200
+    # The Terminal's next look waits until the screen changes, and comes back as soon as it does.
+    scr, start = term(a), time.monotonic()
+    GLib.timeout_add(300, lambda: a.out(b"poke\r\n") and False)
+    r = json.loads(http(f"/api/term?tab={a.id}&v={scr['v']}&wait=1", cookie=me)[2])
+    assert r["v"] > scr["v"] and time.monotonic() - start < 3, r
+    # A tab that isn't on screen isn't drawn by VTE; the phone still sees what it prints (tee() and Screen).
+    hidden = w.add_tab(tdir, "shell", select=False)
+    hidden.pending = b"printf 'hidden-%s \\033[32mgreen\\033[0m\\n' $((6 * 7))\n"
+    assert wait(lambda: any("hidden-42 green" in ln for ln in term(hidden)["text"]), 8), term(hidden)
+    runs = next(line for line in json.loads(http(f"/api/term?tab={hidden.id}", cookie=me)[2])["lines"]
+                if "hidden-42" in "".join(r[0] for r in line) and len(line) > 1)
+    assert runs[1][:2] == ["green", cv.PALETTES["dark"][2][2]], runs  # its colors too
+    assert http("/api/close", {"tab": hidden.id}, me)[0] == 200 and hidden not in w.tabs
+    # A new session from the phone: in a folder you pick, next to the tab the computer shows.
+    form = json.loads(http("/api/new", cookie=me)[2])
+    assert cv.tilde(a.dir) in form["folders"] and ["auto", "Auto"] in form["modes"], form
+    shown, n = w.current, len(w.tabs)
+    code, _, out = http("/api/open", {"kind": "claude", "dir": tdir, "mode": "auto", "text": " -fix it "}, me)
+    new = w.tabs[-1]
+    assert code == 200 and json.loads(out)["tab"] == new.id and len(w.tabs) == n + 1 and w.current is shown
+    assert new.flags == ["--permission-mode", "auto"] and new.args == ["--", "-fix it"], (new.flags, new.args)
+    assert http("/api/open", {"kind": "claude", "dir": tdir, "mode": "yolo"}, me)[0] == 400
+    assert http("/api/open", {"kind": "shell", "dir": "~/no/such/folder"}, me)[0] == 409 and len(w.tabs) == n + 1
+    w.close_tab(new)
+    tp = os.path.join(tdir, "conv.jsonl")  # what the phone shows of a Claude tab: its transcript
+    with open(tp, "w") as f:
+        for d in ({"type": "user", "message": {"content": "fix the login"}},
+                  {"type": "user", "isMeta": True, "message": {"content": [{"type": "text", "text": "meta"}]}},
+                  {"type": "user", "message": {"content": "<command-name>/model</command-name>"}},
+                  {"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "hm"},
+                                                                {"type": "text", "text": "Looking."},
+                                                                {"type": "tool_use", "name": "Read", "input": {"file_path": "/a/b.ts"}}]}},
+                  {"type": "user", "message": {"content": [{"type": "tool_result", "content": "1\n2\n3\n4\n5\n6\n7\n8"}]}},
+                  {"type": "user", "toolUseResult": {"structuredPatch": [{"oldStart": 3, "oldLines": 1, "newStart": 3,
+                                                                          "newLines": 1, "lines": ["-a", "+b"]}]},
+                   "message": {"content": [{"type": "tool_result", "content": "The file was updated."}]}}):
+            f.write(json.dumps(d) + "\n")
+    w.on_hook({"tab": a.id, "event": "SessionStart", "transcript": tp})
+    log = json.loads(http(f"/api/log?tab={a.id}", cookie=me)[2])
+    assert log["items"] == [["you", "fix the login", ""], ["claude", "Looking.", ""], ["tool", "Read", "/a/b.ts"],
+                            ["out", "1\n2\n3\n4\n5\n6\n7\n8", ""], ["diff", "@@ -3,1 +3,1 @@\n-a\n+b", ""]], log
+    assert json.loads(http(f"/api/log?tab={a.id}&size={log['size']}", cookie=me)[2]) == {"same": True}
+    assert json.loads(http(f"/api/log?tab={a.agents[0].id}", cookie=me)[2])["items"] == []  # agents too, once written
+    w.on_hook({"tab": c.id, "event": "PreToolUse", "text": "Which database?", "options": ["Postgres", "SQLite"]})
+    assert c.note == "Question: Which database?\n1. Postgres\n2. SQLite", c.note
+    st = json.loads(http("/api/state", cookie=me)[2])
+    assert [(t["status"], t["note"]) for t in st["tabs"] if t["id"] == c.id] == [("ask", c.note)], st
+    assert http("/api/key", {"tab": a.id, "key": "rm -rf ~"}, me)[0] == 400  # only the keys on the page
+    assert http("/api/key", {"tab": a.id, "key": "esc"}, me, "text/plain")[0] == 415  # a form on another site can't
+    # Allow from the phone needs only the token: a tab that isn't shown (or a blanked screen) isn't redrawn.
+    w.on_hook({"tab": c.id, "event": "PermissionRequest", "tool": "Bash", "input": {"command": "rm -rf build"}})
+    assert http("/api/permit", {"tab": c.id, "token": "old", "answer": "allow"}, me)[0] == 409
+    assert http("/api/permit", {"tab": c.id, "token": c.perm, "answer": "allow"}, me)[0] == 200 and not c.perm
+    a.perm = "pending"  # a message's Enter would pick the dialog's first option, Yes
+    assert http("/api/send", {"tab": a.id, "text": "hi"}, me)[0] == 409 and a.perm
+    assert http("/api/send", {"tab": a.id, "text": "1", "raw": True}, me)[0] == 409 and a.perm
+    a.on_key(None, cv.Gdk.KEY_a, 0, 0)  # answered at the computer: the phone's buttons go
+    assert not a.perm and not a.need
+
+    # A tab's menu on the phone: Rename, Mute. A picture for Claude. The settings that live on the computer.
+    assert http("/api/rename", {"tab": c.id, "name": "  db   work "}, me)[0] == 200 and c.name == "db work"
+    assert http("/api/rename", {"tab": c.id, "name": ""}, me)[0] == 200 and c.name == ""  # the automatic name again
+    assert http("/api/rename", {"tab": "gone", "name": "x"}, me)[0] == 404
+    assert http("/api/mute", {"tab": c.id, "on": "yes"}, me)[0] == 400
+    assert http("/api/mute", {"tab": c.id, "on": True}, me)[0] == 200 and c.muted
+    assert [t["muted"] for t in json.loads(http("/api/state", cookie=me)[2])["tabs"] if t["id"] == c.id] == [True]
+    png = b"\x89PNG\r\n\x1a\n" + os.urandom(64)
+    assert http("/api/upload", {"data": base64.b64encode(png).decode()})[0] == 401
+    code, _, out = http("/api/upload", {"data": base64.b64encode(png).decode()}, me)
+    shot = shlex.split(json.loads(out)["path"])[0]
+    with open(shot, "rb") as f:
+        assert code == 200 and f.read() == png and os.stat(shot).st_mode & 0o777 == 0o600, out
+    assert http("/api/upload", {"data": base64.b64encode(b"<script>").decode()}, me)[0] == 400  # pictures only
+    prefs = json.loads(http("/api/settings", cookie=me)[2])
+    assert prefs["away"] and prefs["limits"] and not prefs["quiet"]["on"] and not prefs["faceid"], prefs
+    assert http("/api/settings", {"away": "no"}, me)[0] == 400
+    assert http("/api/settings", {"quiet": {"on": True, "from": "24:00", "to": "08:00"}}, me)[0] == 400
+    hhmm = [time.strftime("%H:%M", time.localtime(time.time() + d)) for d in (-60, 120)]  # past midnight works too
+    assert http("/api/settings", {"away": False, "quiet": {"on": True, "from": hhmm[0], "to": hhmm[1]}}, me)[0] == 200
+    assert w.remote.cfg["away"] is False and w.remote.quiet()
+    assert http("/api/settings", {"quiet": {"on": False, "from": hhmm[0], "to": hhmm[1]}}, me)[0] == 200
+    assert not w.remote.quiet()
+
+    # Changes on the phone: the files and their diffs, Discard (only what git lists), Commit.
+    repo = tempfile.mkdtemp()
+
+    def git(*args):
+        return subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, text=True).stdout
+
+    def write(name, text):
+        with open(os.path.join(repo, name), "w") as f:
+            f.write(text)
+    git("init", "-q")
+    git("config", "user.name", "Ada")
+    git("config", "user.email", "ada@example.com")
+    write("a.txt", "one\n")
+    git("add", ".")
+    git("commit", "-qm", "first")
+    write("a.txt", "two\n")
+    write("new.txt", "hi\n")
+    write("big.log", "x" * (2 << 20))
+    os.symlink("nowhere", os.path.join(repo, "dangling"))
+    g = w.add_tab(repo, "shell", select=False)
+    ch = json.loads(http(f"/api/changes?tab={g.id}", cookie=me)[2])
+    files = {f["path"]: f for f in ch["files"]}
+    assert ch["repo"] and files["a.txt"]["status"] == "M" and "-one\n+two" in files["a.txt"]["diff"], ch
+    assert files["new.txt"]["status"] == "?" and files["new.txt"]["diff"].endswith("+hi"), files
+    assert files["big.log"]["diff"] == "\u2026 too big to show here" and "dangling" in files
+    for f in ("big.log", "dangling"):
+        assert http("/api/discard", {"tab": g.id, "path": f}, me)[0] == 200 and not os.path.lexists(os.path.join(repo, f))
+    assert http("/api/discard", {"tab": g.id, "path": "../a.txt"}, me)[0] == 409  # not a file git lists
+    assert http("/api/discard", {"tab": g.id, "path": "new.txt"}, me)[0] == 200
+    assert not os.path.exists(os.path.join(repo, "new.txt"))
+    assert http("/api/discard", {"tab": g.id, "path": "a.txt"}, me)[0] == 200
+    assert git("show", ":a.txt") == "one\n" and git("status", "--porcelain") == ""
+    write("b.txt", "b\n")
+    assert http("/api/commit", {"tab": g.id, "message": "  "}, me)[0] == 400
+    assert http("/api/commit", {"tab": g.id, "message": "add b"}, me)[0] == 200
+    assert json.loads(http(f"/api/changes?tab={g.id}", cookie=me)[2]) == {"repo": True, "files": []}
+    assert git("log", "--format=%s").splitlines() == ["add b", "first"]
+    assert json.loads(http(f"/api/changes?tab={b.id}", cookie=me)[2])["repo"] is False  # /tmp
+    assert http("/api/commit", {"tab": b.id, "message": "x"}, me)[0] == 409
+    w.close_tab(g)
+
+    # Notifications: the phone subscribes; a push is encrypted for it and signed with our key; a dead one goes.
+    if cv.ec:
+        from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+        ec = cv.ec
+        # RFC 8291's own example first: a mistake in the key derivation would cancel out in a round trip.
+        rfc = ec.derive_private_key(int.from_bytes(cv.unb64u("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"), "big"),
+                                    ec.SECP256R1())
+        ua = cv.unb64u("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4")
+        secret = rfc.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), ua))
+        keys = cv.push_keys(secret, cv.unb64u("BTBZMqHH6r4Tts7J_aSIgg"), ua, cv.point(rfc.public_key()),
+                            cv.unb64u("DGv6ra1nlYgDCS1FRnbzlw"))
+        assert [cv.b64u(k) for k in keys] == ["oIhVW04MRdy2XN9CiKLxTg", "4h_95klXJ5E_qnoN"]
+        key = json.loads(http("/api/push", cookie=me)[2])["key"]
+        phone, auth = ec.generate_private_key(ec.SECP256R1()), os.urandom(16)
+        sub = {"endpoint": "https://push.example/s1", "keys": {"p256dh": cv.b64u(cv.point(phone.public_key())),
+                                                                "auth": cv.b64u(auth)}}
+        assert http("/api/push", {"sub": {**sub, "endpoint": "http://push.example/s1"}, "on": True}, me)[0] == 400
+        assert http("/api/push", {"sub": sub, "on": True}, me)[0] == 200 and len(w.remote.cfg["subs"]) == 1
+        sent, status = [], [201]
+
+        def fake_push(req, timeout):  # the push service
+            if not req.full_url.startswith("https://push.example/"):
+                return real(req, timeout=timeout)  # the test's own requests to the page
+            sent.append(req)
+            if status[0] >= 400:
+                raise urllib.error.HTTPError(req.full_url, status[0], "", {}, io.BytesIO(b'{"reason":"x"}'))
+            return io.BytesIO(b"")
+        real, cv.urllib.request.urlopen = cv.urllib.request.urlopen, fake_push
+        try:
+            def opened(req):  # what the phone reads
+                body = req.data
+                salt, theirs = body[:16], body[21:86]
+                secret = phone.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), theirs))
+                cek, nonce = cv.push_keys(secret, auth, cv.point(phone.public_key()), theirs, salt)
+                return json.loads(cv.AESGCM(cek).decrypt(nonce, body[86:], None)[:-1])
+            assert http("/api/push/test", {"endpoint": sub["endpoint"]}, me)[0] == 200
+            req = sent[-1]
+            head, claims, sig = req.headers["Authorization"].split("t=")[1].split(",")[0].split(".")
+            assert opened(req)["title"] == "Termwatch"
+            raw = cv.unb64u(sig)
+            ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), cv.unb64u(key)).verify(
+                encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big")),
+                f"{head}.{claims}".encode(), ec.ECDSA(cv.hashes.SHA256()))  # raises if the signature is wrong
+            assert json.loads(cv.unb64u(claims))["aud"] == "https://push.example"
+            w.remote.seen = time.monotonic()  # the page is open on the phone: it asks for the tab list every 1.5 s
+            w.alert(a, "Allow Bash rm -rf build?")
+            time.sleep(.3)
+            assert len(sent) == 1  # it shows the question already: no push
+            w.remote.seen = 0
+            w.alert(a, "Allow Bash rm -rf build?")
+            assert wait(lambda: len(sent) == 2) and sent[-1].headers["Urgency"] == "high"
+            # Held back while you are at the computer, sent once you leave; dropped if the tab moved on meanwhile.
+            here = [True]
+            w.remote.cfg["away"], w.remote.away = True, lambda: not here[0]
+            w.alert(a, "Question: Which one?")
+            time.sleep(.3)
+            assert len(sent) == 2 and a.id in w.remote.held
+            here[0] = False
+            w.remote.release()
+            assert wait(lambda: len(sent) == 3) and not w.remote.held and opened(sent[-1])["body"] == "Question: Which one?"
+            here[0] = True
+            w.alert(a, "Allow Bash: ls?")
+            a.on_key(None, cv.Gdk.KEY_a, 0, 0)  # answered at the computer
+            here[0] = False
+            w.remote.release()
+            time.sleep(.3)
+            assert len(sent) == 3 and not w.remote.held
+            # Quiet hours hold it as well. A muted tab sends nothing.
+            w.remote.cfg["quiet"] = {"on": True, "from": hhmm[0], "to": hhmm[1]}
+            w.alert(a, "Finished and waiting for you.", "done")
+            time.sleep(.3)
+            assert len(sent) == 3 and a.id in w.remote.held
+            w.remote.cfg["quiet"]["on"] = False
+            w.remote.release()
+            assert wait(lambda: len(sent) == 4)
+            w.alert(c, "Allow Bash: rm?")
+            time.sleep(.3)
+            assert len(sent) == 4 and not w.remote.held
+            # Plan limits: one when past 90% (once a window), one when it resets after that.
+            w.usage = {"five_hour": {"used_percentage": 93, "resets_at": time.time() + 3600}}
+            w.update_stats()
+            assert wait(lambda: len(sent) == 5) and opened(sent[-1])["title"] == "5-hour limit", opened(sent[-1])
+            assert opened(sent[-1])["body"].startswith("93% used, resets in ")
+            w.update_stats()
+            time.sleep(.3)
+            assert len(sent) == 5
+            w.usage = {"five_hour": {"used_percentage": 93, "resets_at": time.time() - 1}}  # it reset since
+            w.update_stats()
+            assert wait(lambda: len(sent) == 6) and opened(sent[-1])["body"] == "It reset: you have all of it again."
+            del w.remote.away
+            w.remote.cfg["away"] = False
+            status[0] = 410  # the phone unsubscribed
+            assert http("/api/push/test", {"endpoint": sub["endpoint"]}, me)[0] == 409
+            assert wait(lambda: not w.remote.cfg["subs"])
+        finally:
+            cv.urllib.request.urlopen = real
+        a.need = ""
+
+        # Face ID: a passkey made on the phone (signed in), then signing in with it, once per challenge.
+        made, origin = json.loads(http("/api/passkey")[2]), "https://term.example"
+        assert not made["on"] and made["challenge"]
+        pk = ec.generate_private_key(ec.SECP256R1())
+        spki = pk.public_key().public_bytes(cv.serialization.Encoding.DER,
+                                            cv.serialization.PublicFormat.SubjectPublicKeyInfo)
+
+        def client(kind, challenge):
+            return json.dumps({"type": kind, "challenge": challenge, "origin": origin}).encode()
+        add = {"id": cv.b64u(b"cred-1"), "key": cv.b64u(spki),
+               "clientData": cv.b64u(client("webauthn.create", made["challenge"]))}
+        assert http("/api/passkey/add", add)[0] == 401
+        assert http("/api/passkey/add", add, me)[0] == 200 and json.loads(http("/api/settings", cookie=me)[2])["faceid"]
+        assert http("/api/passkey/add", add, me)[0] == 409  # its challenge is used up
+
+        def face(rp="term.example", flags=5, key=pk, challenge=None):
+            challenge = challenge or json.loads(http("/api/passkey")[2])["challenge"]
+            data = client("webauthn.get", challenge)
+            authd = hashlib.sha256(rp.encode()).digest() + bytes([flags]) + b"\0\0\0\0"
+            sig = key.sign(authd + hashlib.sha256(data).digest(), ec.ECDSA(cv.hashes.SHA256()))
+            return http("/api/passkey/login", {"id": add["id"], "clientData": cv.b64u(data), "authData": cv.b64u(authd),
+                                               "sig": cv.b64u(sig)})
+        assert json.loads(http("/api/passkey")[2])["on"]
+        challenge = json.loads(http("/api/passkey")[2])["challenge"]
+        code, headers, _ = face(challenge=challenge)
+        assert code == 200 and headers["Set-Cookie"].split(";")[0] == me
+        assert face(challenge=challenge)[0] == 401  # once
+        assert face(challenge="made-up")[0] == 401
+        assert face(key=ec.generate_private_key(ec.SECP256R1()))[0] == 401  # another key
+        assert face(flags=1)[0] == 401  # no Face ID, only a tap
+        assert face(rp="evil.example")[0] == 401  # signed for another site
+        assert http("/api/passkey/off", {}, me)[0] == 200 and not json.loads(http("/api/passkey")[2])["on"]
+
+    for _ in range(4):
+        http("/api/login", {"password": "nope"})
+    assert http("/api/login", {"password": "correct horse battery"})[0] == 429  # 5 wrong in 15 minutes
+    w.remote.cfg["passkeys"] = [{"id": "x"}]
+    w.remote.set_password("another long password")
+    assert http("/api/state", cookie=me)[0] == 401 and not w.remote.cfg["passkeys"]  # signed out, Face ID off
+    w.remote.set(on=False)
+    assert not w.remote.server
+    app.show_prefs()  # with its Phone access group
+    assert isinstance(w.get_visible_dialog(), cv.Adw.PreferencesDialog)
+    w.get_visible_dialog().close()
 
     w.search.set_text("x")
     w.find(None)
