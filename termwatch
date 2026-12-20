@@ -1054,28 +1054,30 @@ PWA_HTML = """<!DOCTYPE html>
 <link rel="apple-touch-icon" href="/icon.png">
 <title>Termwatch</title>
 <style>
-/* The look of iOS 27 (Apple's iOS and iPadOS 27 UI kit): system colors, inset grouped lists, Liquid Glass controls. */
+/* The look of iOS 27 (Apple's iOS and iPadOS 27 UI kit): system colors, inset grouped lists, Liquid Glass controls.
+   Every color is light-dark(light, dark): the iPhone's appearance picks one, unless Settings sets data-theme. */
 :root {
   color-scheme: light dark;
-  --bg: #F2F2F7; --cell: #FFFFFF; --press: #D1D1D6; --fill: rgba(118, 118, 128, .12); --sep: rgba(60, 60, 67, .18);
-  --label: #000000; --label2: rgba(60, 60, 67, .6); --label3: rgba(60, 60, 67, .3); --seg-on: #FFFFFF;
-  --blue: #0088FF; --green: #34C759; --orange: #FF8D28; --red: #FF383C; --purple: #CB30E0; --cyan: #00C0E8;
+  --bg: light-dark(#F2F2F7, #000000); --cell: light-dark(#FFFFFF, #1C1C1E); --press: light-dark(#D1D1D6, #3A3A3C);
+  --fill: light-dark(rgba(118, 118, 128, .12), rgba(118, 118, 128, .24));
+  --sep: light-dark(rgba(60, 60, 67, .18), rgba(84, 84, 88, .6));
+  --label: light-dark(#000000, #FFFFFF); --label2: light-dark(rgba(60, 60, 67, .6), rgba(235, 235, 245, .6));
+  --label3: light-dark(rgba(60, 60, 67, .3), rgba(235, 235, 245, .3)); --seg-on: light-dark(#FFFFFF, #636366);
+  --blue: light-dark(#0088FF, #0091FF); --green: light-dark(#34C759, #30D158); --orange: light-dark(#FF8D28, #FF9230);
+  --red: light-dark(#FF383C, #FF4245); --purple: light-dark(#CB30E0, #DB34F2); --cyan: light-dark(#00C0E8, #3CD3FE);
   --gray: #8E8E93;
-  --glass: rgba(255, 255, 255, .72);
-  --glass-edge: 1.25px 0 0 -.75px #D0D0D0, -1.25px 0 0 -.75px #D0D0D0, 0 0 0 .5px #E8E8E8, 0 8px 15px rgba(0, 0, 0, .04);
-  --add: rgba(52, 199, 89, .16); --del: rgba(255, 56, 60, .14);
+  --glass: light-dark(rgba(255, 255, 255, .72), rgba(44, 44, 46, .78));
+  --glass-edge: inset 0 .5px 0 light-dark(transparent, rgba(255, 255, 255, .16)),
+    1.25px 0 0 -.75px light-dark(#D0D0D0, transparent), -1.25px 0 0 -.75px light-dark(#D0D0D0, transparent),
+    0 0 0 .5px light-dark(#E8E8E8, rgba(255, 255, 255, .08)), 0 8px 15px light-dark(rgba(0, 0, 0, .04), rgba(0, 0, 0, .3));
+  --add: light-dark(rgba(52, 199, 89, .16), rgba(48, 209, 88, .2));
+  --del: light-dark(rgba(255, 56, 60, .14), rgba(255, 66, 69, .22));
   --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 20px; --s6: 24px; --s7: 32px;
   --ui: -apple-system, system-ui, "Segoe UI", Roboto, sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, "DejaVu Sans Mono", monospace;
 }
-@media (prefers-color-scheme: dark) {
-  :root { --bg: #000000; --cell: #1C1C1E; --press: #3A3A3C; --fill: rgba(118, 118, 128, .24); --sep: rgba(84, 84, 88, .6);
-          --label: #FFFFFF; --label2: rgba(235, 235, 245, .6); --label3: rgba(235, 235, 245, .3); --seg-on: #636366;
-          --blue: #0091FF; --green: #30D158; --orange: #FF9230; --red: #FF4245; --purple: #DB34F2; --cyan: #3CD3FE;
-          --glass: rgba(44, 44, 46, .78);
-          --glass-edge: inset 0 .5px 0 rgba(255, 255, 255, .16), 0 0 0 .5px rgba(255, 255, 255, .08), 0 8px 15px rgba(0, 0, 0, .3);
-          --add: rgba(48, 209, 88, .2); --del: rgba(255, 66, 69, .22); }
-}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body { margin: 0; background: var(--bg); color: var(--label); font: 17px/1.3 var(--ui); -webkit-text-size-adjust: 100%; }
 html { overflow: hidden; }
@@ -1431,6 +1433,17 @@ input[type="checkbox"] { margin: 0; accent-color: var(--green); }  /* iOS draws 
   </header>
   <div class="scroller">
     <h1 class="large">Settings</h1>
+    <h2 class="section">Appearance</h2>
+    <div class="group">
+      <div class="row">
+        <div id="theme" class="seg grow" role="radiogroup" aria-label="Appearance">
+          <label><input type="radio" name="theme" value="auto" checked>Automatic</label>
+          <label><input type="radio" name="theme" value="light">Light</label>
+          <label><input type="radio" name="theme" value="dark">Dark</label>
+        </div>
+      </div>
+    </div>
+    <p class="footnote">Automatic follows your iPhone. Saved on this phone only.</p>
     <h2 class="section">Notifications</h2>
     <div class="group">
       <label class="row"><span class="grow">Allow Notifications</span><input id="push-on" type="checkbox" switch></label>
@@ -1548,6 +1561,23 @@ let changed = 0, changesFor = "";  // Changes: how many files it lists, and the 
 const openFiles = new Set();  // files whose diff you opened
 let swiped = null, closing = false;  // the row whose actions are out; a touch that only puts them away
 let challenge = "";  // what Face ID signs next
+
+// Appearance: Automatic follows the iPhone; Light or Dark is kept on this phone.
+function setTheme(pick) {
+  const root = document.documentElement, [light, dark] = document.querySelectorAll('meta[name="theme-color"]');
+  if (pick === "light" || pick === "dark") root.dataset.theme = pick;
+  else delete root.dataset.theme;
+  light.content = pick === "dark" ? "#000000" : "#F2F2F7";
+  dark.content = pick === "light" ? "#F2F2F7" : "#000000";
+}
+const theme = () => document.documentElement.dataset.theme
+  || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+setTheme(localStorage.getItem("theme"));
+document.querySelector(`#theme [value="${document.documentElement.dataset.theme || "auto"}"]`).checked = true;
+$("theme").onchange = (e) => {
+  localStorage.setItem("theme", e.target.value);
+  setTheme(e.target.value);
+};
 // In the Terminal, keys go to the tab as you type them. The box keeps the line you are typing, after a character
 // you don't see: Backspace in an empty box would send nothing, and it must reach text the tab already had.
 const PAD = "\u200b";
@@ -1889,7 +1919,7 @@ async function loadView(wait = false, force = false) {
   if (!t) return;
   if (viewOf(t) === "changes") return loadChanges(force);
   const term = termOn(t);
-  const scheme = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  const scheme = theme();
   const q = `tab=${encodeURIComponent(id)}`;
   const r = await api(term ? `/api/term?${q}&lines=${rows}&scheme=${scheme}&v=${scheme === termScheme ? termV : ""}`
     + (wait ? "&wait=1" : "") : `/api/log?${q}&bytes=${bytes}&size=${logSize}`);
