@@ -300,6 +300,11 @@ def check():
         return out["r"]
     code, _, page = http("/")
     assert code == 200 and b'rel="manifest"' in page and http("/icon.png")[0] == 200
+    loader = cv.GdkPixbuf.PixbufLoader()  # the desktop icon, without its margin and corners
+    loader.write(http("/icon.png")[2])
+    loader.close()
+    icon = loader.get_pixbuf()
+    assert icon.get_width() == 180 and icon.get_pixels()[3] == 255  # square: iOS rounds it, and see-through goes black
     assert http("/favicon.png")[2][:8] == b"\x89PNG\r\n\x1a\n"
     assert b'href="/icon.png?v=2"' in page and http("/icon.png?v=2")[2] == http("/icon.png")[2]
     code, headers, packed = http("/app.js", extra={"Accept-Encoding": "gzip, br"})  # smaller on mobile data

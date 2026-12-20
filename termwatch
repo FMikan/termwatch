@@ -1041,44 +1041,6 @@ EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # what a repo without c
 PWA_MANIFEST = json.dumps({"name": "Termwatch", "short_name": "Termwatch", "start_url": "/", "scope": "/",
                            "display": "standalone", "background_color": "#191918", "theme_color": "#191918",
                            "icons": [{"src": "/icon.png?v=2", "sizes": "180x180", "type": "image/png"}]}).encode()
-# The phone app's icon, light, after iOS 27's layered glass icons: a terminal pane with an orange light behind it.
-PWA_ICON = """<svg xmlns="http://www.w3.org/2000/svg" width="180" height="180" viewBox="0 0 180 180">
-  <defs>
-    <clipPath id="shape"><rect width="180" height="180" rx="CORNER"/></clipPath>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#E2E6EE"/>
-    </linearGradient>
-    <radialGradient id="glow" cx=".35" cy=".3" r=".8">
-      <stop offset="0" stop-color="#FFC170"/><stop offset=".55" stop-color="#FF8A1F"/><stop offset="1" stop-color="#FF5E00"/>
-    </radialGradient>
-    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#FFFFFF"/><stop offset=".6" stop-color="#FFFFFF" stop-opacity=".3"/>
-      <stop offset="1" stop-color="#8A93A6" stop-opacity=".35"/>
-    </linearGradient>
-    <linearGradient id="ink" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#2C2C2E"/><stop offset="1" stop-color="#0B0B0C"/>
-    </linearGradient>
-    <clipPath id="pane"><rect x="20" y="44" width="140" height="106" rx="32"/></clipPath>
-    <filter id="frost" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="10"/></filter>
-    <filter id="lift" x="-30%" y="-30%" width="160%" height="170%">
-      <feDropShadow dx="0" dy="9" stdDeviation="10" flood-color="#28324A" flood-opacity=".22"/>
-    </filter>
-  </defs>
-  <g clip-path="url(#shape)">
-  <rect width="180" height="180" fill="url(#bg)"/>
-  <circle cx="134" cy="46" r="34" fill="url(#glow)"/>
-  <rect x="20" y="44" width="140" height="106" rx="32" fill="#FFFFFF" filter="url(#lift)"/>
-  <g clip-path="url(#pane)">
-    <rect x="20" y="44" width="140" height="106" fill="#F4F6F9"/>
-    <circle cx="134" cy="46" r="34" fill="url(#glow)" filter="url(#frost)" opacity=".9"/>
-    <rect x="20" y="44" width="140" height="106" fill="#FFFFFF" fill-opacity=".5"/>
-  </g>
-  <rect x="20.75" y="44.75" width="138.5" height="104.5" rx="31.25" fill="none" stroke="url(#edge)" stroke-width="1.5"/>
-  <path d="M48 77 L70 97 L48 117" fill="none" stroke="url(#ink)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="82" y="108" width="42" height="14" rx="7" fill="url(#ink)"/>
-  </g>
-</svg>
-"""
 PWA_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -2782,16 +2744,26 @@ def scrypt(password, salt):
 
 
 def app_icon(size, corner):
-    """The phone app's icon as a PNG: square with corner=0 for the home screen (iOS rounds it), rounded for the
-    favicon."""
-    loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
-    loader.set_size(size, size)
-    try:
-        loader.write(PWA_ICON.replace("CORNER", str(corner)).encode())
-        loader.close()
-    except GLib.Error:  # no SVG loader (librsvg) installed
-        return None
-    return loader.get_pixbuf().save_to_bufferv("png", [], [])[1]
+    """The app icon as a PNG for the phone, without the desktop icon's margin: square (corner=0) for the home
+    screen, which iOS rounds itself, or rounded for the favicon."""
+    dirs = [os.path.join(os.path.dirname(os.path.realpath(__file__)), "data")]  # run from source
+    dirs += [os.path.join(d, "icons", "hicolor", "scalable", "apps") for d in (GLib.get_user_data_dir(),
+                                                                                *GLib.get_system_data_dirs())]
+    for d in dirs:
+        try:
+            with open(os.path.join(d, APP_ID + ".svg"), encoding="utf-8") as f:
+                svg = f.read().replace('viewBox="-20 -20 220 220"', 'viewBox="0 0 180 180"')
+        except OSError:
+            continue
+        loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+        loader.set_size(size, size)
+        try:
+            loader.write(svg.replace('rx="40"/>', f'rx="{corner}"/>', 1).encode())  # the icon's own shape
+            loader.close()
+        except GLib.Error:  # no SVG loader (librsvg) installed
+            return None
+        return loader.get_pixbuf().save_to_bufferv("png", [], [])[1]
+    return None
 
 
 # --- notifications on the phone: web push (RFC 8030), encrypted for the phone (RFC 8291), signed by us (RFC 8292) ---

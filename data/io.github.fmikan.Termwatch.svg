@@ -1,10 +1,36 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect x="8" y="12" width="112" height="104" rx="20" fill="#1C1B19"/>
-  <rect x="8" y="12" width="112" height="104" rx="20" fill="none" stroke="#3A3834" stroke-width="2"/>
-  <rect x="20" y="28" width="22" height="12" rx="4" fill="#E8A33D"/>
-  <rect x="20" y="46" width="22" height="12" rx="4" fill="#4A4741"/>
-  <rect x="20" y="64" width="22" height="12" rx="4" fill="#4A4741"/>
-  <rect x="50" y="24" width="2" height="80" fill="#3A3834"/>
-  <path d="M64 50 L80 62 L64 74" fill="none" stroke="#ECEAE3" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="86" y="72" width="22" height="6" rx="3" fill="#ECEAE3"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-20 -20 220 220">
+  <defs>
+    <clipPath id="shape"><rect width="180" height="180" rx="40"/></clipPath>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#E2E6EE"/>
+    </linearGradient>
+    <radialGradient id="glow" cx=".35" cy=".3" r=".8">
+      <stop offset="0" stop-color="#FFC170"/><stop offset=".55" stop-color="#FF8A1F"/><stop offset="1" stop-color="#FF5E00"/>
+    </radialGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/><stop offset=".6" stop-color="#FFFFFF" stop-opacity=".3"/>
+      <stop offset="1" stop-color="#8A93A6" stop-opacity=".35"/>
+    </linearGradient>
+    <linearGradient id="ink" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2C2C2E"/><stop offset="1" stop-color="#0B0B0C"/>
+    </linearGradient>
+    <clipPath id="pane"><rect x="20" y="44" width="140" height="106" rx="32"/></clipPath>
+    <filter id="frost" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="10"/></filter>
+    <filter id="lift" x="-30%" y="-30%" width="160%" height="170%">
+      <feDropShadow dx="0" dy="9" stdDeviation="10" flood-color="#28324A" flood-opacity=".22"/>
+    </filter>
+  </defs>
+  <g clip-path="url(#shape)">
+  <rect width="180" height="180" fill="url(#bg)"/>
+  <circle cx="134" cy="46" r="34" fill="url(#glow)"/>
+  <rect x="20" y="44" width="140" height="106" rx="32" fill="#FFFFFF" filter="url(#lift)"/>
+  <g clip-path="url(#pane)">
+    <rect x="20" y="44" width="140" height="106" fill="#F4F6F9"/>
+    <circle cx="134" cy="46" r="34" fill="url(#glow)" filter="url(#frost)" opacity=".9"/>
+    <rect x="20" y="44" width="140" height="106" fill="#FFFFFF" fill-opacity=".5"/>
+  </g>
+  <rect x="20.75" y="44.75" width="138.5" height="104.5" rx="31.25" fill="none" stroke="url(#edge)" stroke-width="1.5"/>
+  <path d="M48 77 L70 97 L48 117" fill="none" stroke="url(#ink)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="82" y="108" width="42" height="14" rx="7" fill="url(#ink)"/>
+  </g>
 </svg>
