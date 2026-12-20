@@ -12,7 +12,96 @@ import subprocess
 import sys
 import time
 
-import gi
+
+def tee():
+    """`termwatch --tee CMD…` runs CMD in a pty of its own and copies what it prints to the tab (stdout) and to fd 3,
+    which Termwatch reads for the phone. VTE doesn't parse a tab that isn't drawn, and nothing is drawn while the
+    screen is off; this copy keeps coming. The window size goes along on fd 3 as \\e]termwatch;size;ROWS;COLS\\a."""
+    import fcntl
+    import pty
+    import select
+    import termios
+    import tty
+
+    def put(fd, data):
+        while data:
+            data = data[os.write(fd, data):]
+
+    copy = True
+    try:
+        os.set_inheritable(3, False)  # for this process only, not for CMD and what it starts
+    except OSError:
+        copy = False  # started by hand: no copy
+
+    def share(data):
+        nonlocal copy
+        if copy:
+            try:
+                put(3, data)
+            except OSError:  # Termwatch went away: the tab keeps working
+                copy = False
+
+    pid, master = pty.fork()
+    if pid == 0:
+        try:
+            os.execvp(sys.argv[2], sys.argv[2:])
+        finally:
+            os._exit(127)
+
+    def size(*_):
+        try:
+            ws = fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8)
+            fcntl.ioctl(master, termios.TIOCSWINSZ, ws)
+            rows, cols = int.from_bytes(ws[:2], sys.byteorder), int.from_bytes(ws[2:4], sys.byteorder)
+            share(f"\x1b]termwatch;size;{rows};{cols}\x07".encode())
+        except OSError:
+            pass
+    try:
+        mode = termios.tcgetattr(0)
+        tty.setraw(0, termios.TCSANOW)  # keys go to CMD's own pty as they are (Ctrl+C there); nothing typed is lost
+    except termios.error:
+        mode = None
+    size()  # also tells Termwatch that keys pass through now (see Tab.pump)
+    signal.signal(signal.SIGWINCH, size)
+    watch = [0, master]
+    try:
+        while True:
+            ready = select.select(watch, [], [])[0]
+            if master in ready:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:  # EIO: CMD closed its terminal
+                    break
+                if not data:
+                    break
+                put(1, data)
+                share(data)
+            if 0 in ready:
+                try:
+                    data = os.read(0, 65536)
+                except OSError:  # the tab is gone (Termwatch quit): CMD gets its hangup when we exit
+                    break
+                if data:
+                    put(master, data)
+                else:
+                    watch.remove(0)
+    finally:
+        try:
+            if mode:
+                termios.tcsetattr(0, termios.TCSAFLUSH, mode)
+        except termios.error:
+            pass
+    code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    if code < 0:  # killed by a signal: end the same way, so Termwatch sees what CMD saw
+        signal.signal(-code, signal.SIG_DFL)
+        os.kill(os.getpid(), -code)
+    sys.exit(code)
+
+
+if len(sys.argv) > 2 and sys.argv[1] == "--tee":
+    tee()
+
+import gi  # noqa: E402
 
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib  # noqa: E402
@@ -50,6 +139,7 @@ def hook():
             "bg": sum(1 for t in d.get("background_tasks") or [] if isinstance(t, dict)
                       and t.get("type") in ("subagent", "workflow") and t.get("status") in ("running", "pending")),
             "tool": d.get("tool_name", ""),
+            "options": [str(o.get("label")) for o in q[0].get("options") or [] if isinstance(o, dict)],
             "input": d.get("tool_input") if isinstance(d.get("tool_input"), dict) else {},
         }
         send(msg)
@@ -107,11 +197,23 @@ if len(sys.argv) > 1 and sys.argv[1] == "--statusline":
     statusline()
     sys.exit(0)
 
+import codecs  # noqa: E402  (only the app needs these, not every hook call)
+import functools  # noqa: E402
+import gzip  # noqa: E402
+import hashlib  # noqa: E402
+import hmac  # noqa: E402
+import secrets  # noqa: E402
+import threading  # noqa: E402
+import unicodedata  # noqa: E402
+import urllib.parse  # noqa: E402
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
+
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
+gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Adw", "1")
 gi.require_version("Vte", "3.91")
-from gi.repository import Adw, Gdk, GObject, Gtk, Pango, Vte  # noqa: E402
+from gi.repository import Adw, Gdk, GdkPixbuf, GObject, Gtk, Pango, Vte  # noqa: E402
 
 # If the app was started from inside a Claude session, drop that session's internal variables (claude would refuse to start).
 for _k in [k for k in os.environ if re.match(r"CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_CODE_(ENTRYPOINT|EXECPATH|MESSAGING_|SESSION_|CHILD_)", k)]:
@@ -127,6 +229,7 @@ os.environ["PATH"] = ":".join(_path)
 SOUND = shutil.which("canberra-gtk-play")
 
 _cmd = f"{shlex.quote(sys.executable)} {shlex.quote(os.path.realpath(__file__))}"
+TEE = [sys.executable, os.path.realpath(__file__), "--tee"]  # every tab runs through tee(): a copy for the phone
 _h = {"hooks": [{"type": "command", "command": _cmd + " --hook", "timeout": 10}]}
 HOOKS = json.dumps({"statusLine": {"type": "command", "command": _cmd + " --statusline"}, "hooks": {
     "SessionStart": [_h],
@@ -413,6 +516,1693 @@ def is_mono(item):
     return (item.get_family() if isinstance(item, Pango.FontFace) else item).is_monospace()
 
 
+DIFF_SGR = {"+": "32", "-": "31"}  # a file edit's added and removed lines, in the agent pane
+
+
+def transcript_items(d, seen, full=False):
+    """What one line of a Claude Code transcript (JSONL) shows, as (kind, text, detail): you, claude, tool (name,
+    summary), out, err (a tool's result), diff (a file edit, lines starting with @@, +, - or a space), report (an
+    agent's final report). Results are cut to 6 lines, or with full to 400 lines for the phone, which folds them.
+    seen carries state from line to line: agent (its later prompts are Claude's internal nudges), prompted, hidden."""
+    c = (d.get("message") or {}).get("content")
+    keep, width = (400, 1000) if full else (6, 300)
+
+    def cut(lines):
+        more = f"\n… {len(lines) - keep} more lines" if len(lines) > keep else ""
+        return "\n".join(ln[:width] for ln in lines[:keep]) + more
+    s = lambda x: CTRL_RE.sub("", str(x or "")).strip()  # noqa: E731  tool output must not drive the terminal
+    if d.get("type") not in ("user", "assistant") or d.get("isMeta"):
+        return []
+    if d["type"] == "user" and isinstance(c, str):
+        # In a conversation, <tags> wrap slash commands and agent results; in an agent, only the first prompt is real.
+        if seen["prompted"] if seen["agent"] else c.lstrip().startswith("<"):
+            return []
+        seen["prompted"] = True
+        return [("you", s(c), "")]
+    out = []
+    for b in c if isinstance(c, list) else ():
+        k = b.get("type") if isinstance(b, dict) else None
+        if k == "text" and s(b.get("text")):
+            if d["type"] == "user" and not seen["agent"]:
+                if not b["text"].lstrip().startswith("<"):
+                    out.append(("you", s(b["text"]), ""))  # a message with an image
+            else:
+                out.append(("claude", s(b["text"]), ""))
+        elif k == "tool_use" and b.get("name") == "SubagentHandback":
+            # The agent's final report to Claude; show it as text, hide the tool's JSON reply.
+            seen["hidden"].add(b.get("id"))
+            out.append(("report", s((b.get("input") or {}).get("message")), ""))
+        elif k == "tool_use":
+            out.append(("tool", s(b.get("name")), tool_summary(b.get("input"))))
+        elif k == "tool_result" and b.get("tool_use_id") not in seen["hidden"]:
+            diff = patch_lines(d["toolUseResult"]) if isinstance(d.get("toolUseResult"), dict) else []
+            if diff and not b.get("is_error"):
+                out.append(("diff", cut(diff), ""))
+                continue
+            res = b.get("content")
+            if isinstance(res, list):
+                res = "\n".join(x.get("text", "") for x in res if isinstance(x, dict))
+            out.append(("err" if b.get("is_error") else "out", cut(s(res).splitlines()), ""))
+    return out
+
+
+def patch_lines(r):
+    """A file edit as diff lines (@@, +, - or a space first), from the result Claude Code keeps in the transcript."""
+    if r.get("type") == "create" and isinstance(r.get("content"), str):
+        return ["+" + ln for ln in r["content"].splitlines()]
+    out = []
+    for h in r.get("structuredPatch") or ():
+        if isinstance(h, dict) and isinstance(h.get("lines"), list):
+            out.append(f"@@ -{h.get('oldStart')},{h.get('oldLines')} +{h.get('newStart')},{h.get('newLines')} @@")
+            out += [CTRL_RE.sub("", str(x)) for x in h["lines"]]
+    return out
+
+
+@functools.lru_cache(maxsize=4096)
+def cell_width(ch):
+    """How many terminal cells a character takes: 0 for combining marks, 2 for wide (CJK, most emoji)."""
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+
+
+BOLD, DIM, ITALIC, UNDERLINE, INVERSE, STRIKE = 1, 2, 4, 8, 16, 32
+PLAIN = (None, None, 0)  # a style: (fg, bg, attrs); a color is None (the default), 0-255 or "#rrggbb"
+SGR_ON = {1: BOLD, 2: DIM, 3: ITALIC, 4: UNDERLINE, 7: INVERSE, 9: STRIKE}
+SGR_OFF = {22: BOLD | DIM, 23: ITALIC, 24: UNDERLINE, 27: INVERSE, 29: STRIKE}
+CSI_RE = re.compile(r"\x1b\[([0-?]*)[ -/]*([@-~])")
+STR_RE = re.compile(r"\x1b[\]P^_X]([\s\S]*?)(?:\x07|\x1b\\)")  # OSC, DCS, APC, PM, SOS
+TEXT_RE = re.compile(r"[^\x00-\x1f\x7f\x1b]+")
+
+
+class Screen:
+    """A small terminal emulator: what a tab shows, for the phone. Each tab's output also lands here (see tee()), so
+    it is current when VTE has nothing drawn. Enough of xterm for Claude Code and shells: text, colors, cursor
+    moves, erasing, scrolling, the alternate screen of full-screen programs."""
+    KEEP = 3000  # lines of scrollback
+
+    def __init__(self, rows=24, cols=80):
+        self.lock, self.version, self.rows, self.cols = threading.Lock(), 0, rows, cols
+        self.reset()
+
+    def reset(self):
+        self.lines = []  # scrollback, each line a list of (text, style) runs
+        self.main = [self.blank() for _ in range(self.rows)]
+        self.screen, self.alt = self.main, False
+        self.x = self.y = 0
+        self.wrap = False  # past the last column: the next character starts a new line
+        self.autowrap, self.style, self.saved, self.last = True, PLAIN, (0, 0, PLAIN), " "
+        self.cursor = True  # shown; programs that draw their own (Claude Code) hide it
+        self.top, self.bottom = 0, self.rows - 1
+        self.pending, self.decode = "", codecs.getincrementaldecoder("utf-8")("replace").decode
+
+    def blank(self, style=PLAIN):
+        """A row: its characters, their styles, and whether the text goes on in the next row (a soft wrap)."""
+        return [[" "] * self.cols, [style] * self.cols, False]
+
+    def feed(self, data):
+        with self.lock:
+            s = self.pending + self.decode(data)
+            i, n = 0, len(s)
+            while i < n:
+                ch = s[i]
+                if ch == "\x1b":
+                    if i + 1 == n:
+                        break
+                    nxt = s[i + 1]
+                    if nxt == "[":
+                        m = CSI_RE.match(s, i)
+                        if not m:
+                            if re.fullmatch(r"\x1b\[[0-?]*[ -/]*", s[i:i + 64]) and n - i < 64:
+                                break  # the rest comes with the next read
+                            i += 2
+                            continue
+                        self.csi(m[1], m[2])
+                    elif nxt in "]P^_X":
+                        m = STR_RE.match(s, i)
+                        if not m:
+                            if n - i < 65536:
+                                break
+                            i = n  # an endless string: drop it
+                            continue
+                        size = re.fullmatch(r"termwatch;size;(\d+);(\d+)", m[1])
+                        if size:
+                            self.resize(int(size[1]), int(size[2]))
+                    elif nxt in "()*+#%":
+                        if i + 2 >= n:
+                            break
+                        i += 3
+                        continue
+                    else:
+                        self.esc(nxt)
+                        i += 2
+                        continue
+                    i = m.end()
+                elif ch < " " or ch == "\x7f":
+                    self.control(ch)
+                    i += 1
+                else:
+                    m = TEXT_RE.match(s, i)
+                    self.text(m[0])
+                    i = m.end()
+            self.pending = s[i:]
+            self.version += 1
+
+    def text(self, run):
+        row = self.screen[self.y]
+        for ch in run:
+            w = 1 if ch < "̀" else cell_width(ch)
+            if not w:
+                x = self.x - (not self.wrap)
+                if x >= 0:
+                    row[0][x - (row[0][x] == "" and x > 0)] += ch  # a combining mark joins the character before it
+                continue
+            if self.wrap or self.x + w > self.cols:
+                if self.autowrap:
+                    row[2], self.x = True, 0
+                    self.linefeed()
+                    row = self.screen[self.y]
+                else:
+                    self.x, self.wrap = self.cols - w, False
+            x, chars, styles = self.x, row[0], row[1]
+            if chars[x] == "" and x:
+                chars[x - 1] = " "  # half of a wide character is gone
+            if x + w < self.cols and chars[x + w] == "":
+                chars[x + w] = " "
+            chars[x], styles[x] = ch, self.style
+            if w == 2:
+                chars[x + 1], styles[x + 1] = "", self.style
+            self.last = ch
+            if x + w >= self.cols:
+                self.x, self.wrap = self.cols - 1, True
+            else:
+                self.x = x + w
+
+    def control(self, ch):
+        if ch == "\r":
+            self.x, self.wrap = 0, False
+        elif ch in "\n\v\f":
+            self.linefeed()
+        elif ch == "\b":
+            self.x, self.wrap = max(0, self.x - 1), False
+        elif ch == "\t":
+            self.x, self.wrap = min(self.cols - 1, (self.x // 8 + 1) * 8), False
+
+    def linefeed(self):
+        self.wrap = False
+        if self.y == self.bottom:
+            self.scroll(1)
+        elif self.y < self.rows - 1:
+            self.y += 1
+
+    def scroll(self, n, up=True):
+        """Scroll the scrolling region; lines leaving the top of the main screen go to the scrollback."""
+        for _ in range(min(n, self.rows)):
+            if up:
+                row = self.screen.pop(self.top)
+                if self.top == 0 and not self.alt:
+                    self.lines.append((self.runs(row), row[2]))
+                self.screen.insert(self.bottom, self.blank(self.erase))
+            else:
+                self.screen.pop(self.bottom)
+                self.screen.insert(self.top, self.blank(self.erase))
+        del self.lines[:-self.KEEP]
+
+    @property
+    def erase(self):
+        """What erased cells look like: blank, with the current background (as xterm does)."""
+        return PLAIN if self.style[1] is None else (None, self.style[1], 0)
+
+    def clear(self, row, a, b):
+        row[0][a:b], row[1][a:b] = [" "] * (b - a), [self.erase] * (b - a)
+        if b >= self.cols:
+            row[2] = False
+
+    def esc(self, c):
+        if c == "7":
+            self.saved = (self.x, self.y, self.style)
+        elif c == "8":
+            self.x, self.y, self.style = self.saved
+            self.x, self.y, self.wrap = min(self.x, self.cols - 1), min(self.y, self.rows - 1), False
+        elif c == "M":  # reverse index
+            if self.y == self.top:
+                self.scroll(1, up=False)
+            elif self.y:
+                self.y -= 1
+        elif c == "D":
+            self.linefeed()
+        elif c == "E":
+            self.x = 0
+            self.linefeed()
+        elif c == "c":
+            self.reset()
+
+    def csi(self, p, f):
+        if p[:1] in ("?", ">", "<", "="):
+            if p[:1] == "?" and f in "hl":
+                for mode in p[1:].split(";"):
+                    self.mode(mode, f == "h")
+            return
+        if f == "m":
+            return self.sgr(p)
+        a = [int(v) if v.isdigit() else 0 for v in re.split("[;:]", p)] if p else []
+        n = max(1, a[0] if a else 1)
+        rows, cols = self.rows, self.cols
+        if f in "ABCDEFGHf`de":
+            self.wrap = False
+        if f == "A":
+            self.y = max(0, self.y - n)
+        elif f in "Be":
+            self.y = min(rows - 1, self.y + n)
+        elif f in "Ca":
+            self.x = min(cols - 1, self.x + n)
+        elif f == "D":
+            self.x = max(0, self.x - n)
+        elif f == "E":
+            self.x, self.y = 0, min(rows - 1, self.y + n)
+        elif f == "F":
+            self.x, self.y = 0, max(0, self.y - n)
+        elif f in "G`":
+            self.x = min(cols - 1, n - 1)
+        elif f == "d":
+            self.y = min(rows - 1, n - 1)
+        elif f in "Hf":
+            self.y = min(rows - 1, max(1, a[0] if a else 1) - 1)
+            self.x = min(cols - 1, max(1, a[1] if len(a) > 1 else 1) - 1)
+        elif f == "J":
+            mode = a[0] if a else 0
+            if mode == 3:
+                self.lines.clear()
+            elif mode == 2:
+                if not self.alt:  # as VTE does: what was on screen moves up into the scrollback
+                    rows_out = [(self.runs(r), r[2]) for r in self.screen]
+                    while rows_out and not rows_out[-1][0]:
+                        rows_out.pop()
+                    self.lines += rows_out
+                    del self.lines[:-self.KEEP]
+                for r in self.screen:
+                    self.clear(r, 0, cols)
+            else:
+                self.clear(self.screen[self.y], *((self.x, cols) if mode == 0 else (0, self.x + 1)))
+                for r in self.screen[self.y + 1:] if mode == 0 else self.screen[:self.y]:
+                    self.clear(r, 0, cols)
+        elif f == "K":
+            mode = a[0] if a else 0
+            self.clear(self.screen[self.y], *((self.x, cols) if mode == 0 else (0, self.x + 1) if mode == 1 else (0, cols)))
+        elif f in "LM" and self.top <= self.y <= self.bottom:
+            for _ in range(min(n, self.bottom - self.y + 1)):
+                if f == "L":
+                    self.screen.pop(self.bottom)
+                    self.screen.insert(self.y, self.blank(self.erase))
+                else:
+                    self.screen.pop(self.y)
+                    self.screen.insert(self.bottom, self.blank(self.erase))
+            self.x = 0
+        elif f in "P@X":
+            row, n = self.screen[self.y], min(n, cols - self.x)
+            if f == "P":
+                del row[0][self.x:self.x + n], row[1][self.x:self.x + n]
+                row[0] += [" "] * n
+                row[1] += [self.erase] * n
+            elif f == "@":
+                row[0][self.x:self.x] = [" "] * n
+                row[1][self.x:self.x] = [self.erase] * n
+                del row[0][cols:], row[1][cols:]
+            else:
+                self.clear(row, self.x, self.x + n)
+        elif f in "ST":
+            self.scroll(n, up=f == "S")
+        elif f == "r":
+            top, bottom = (a[0] or 1) - 1 if a else 0, (a[1] if len(a) > 1 and a[1] else rows) - 1
+            if 0 <= top < bottom < rows:
+                self.top, self.bottom = top, bottom
+                self.x = self.y = 0
+        elif f == "s" and not p:
+            self.saved = (self.x, self.y, self.style)
+        elif f == "u":
+            self.esc("8")
+        elif f == "b":
+            self.text(self.last * min(n, 4 * cols))
+
+    def mode(self, m, on):
+        if m == "7":
+            self.autowrap = on
+        elif m == "25":
+            self.cursor = on
+        elif m in ("1049", "1047", "47") and on != self.alt:
+            if on:
+                if m == "1049":
+                    self.saved = (self.x, self.y, self.style)
+                self.screen, self.alt = [self.blank() for _ in range(self.rows)], True
+            else:
+                self.screen, self.alt = self.main, False
+                if m == "1049":
+                    self.esc("8")
+            self.top, self.bottom = 0, self.rows - 1
+
+    def sgr(self, p):
+        parts, (fg, bg, at), i = p.split(";") if p else ["0"], self.style, 0
+        while i < len(parts):
+            sub = parts[i].split(":")
+            c = int(sub[0]) if sub[0].isdigit() else 0
+            if c == 0:
+                fg, bg, at = PLAIN
+            elif c in SGR_ON:
+                at |= SGR_ON[c]
+            elif c in SGR_OFF:
+                at &= ~SGR_OFF[c]
+            elif 30 <= c <= 37 or 90 <= c <= 97:
+                fg = c - 30 if c < 90 else c - 82
+            elif 40 <= c <= 47 or 100 <= c <= 107:
+                bg = c - 40 if c < 100 else c - 92
+            elif c == 39:
+                fg = None
+            elif c == 49:
+                bg = None
+            elif c in (38, 48, 58):
+                if len(sub) > 1:  # 38:5:n, 38:2:r:g:b or 38:2:space:r:g:b
+                    args = sub[1:] if not (sub[1] == "2" and len(sub) == 6) else ["2", *sub[3:]]
+                else:  # 38;5;n or 38;2;r;g;b
+                    take = {"5": 2, "2": 4}.get(parts[i + 1] if i + 1 < len(parts) else "", 1)
+                    args, i = parts[i + 1:i + 1 + take], i + take
+                color = None
+                try:
+                    if args[0] == "5":
+                        color = int(args[1]) & 255
+                    elif args[0] == "2":
+                        color = "#%02x%02x%02x" % tuple(int(v or 0) & 255 for v in args[1:4])
+                except (IndexError, ValueError, TypeError):
+                    pass
+                if c == 38:
+                    fg = color
+                elif c == 48:
+                    bg = color
+            i += 1
+        self.style = PLAIN if (fg, bg, at) == PLAIN else (fg, bg, at)
+
+    def resize(self, rows, cols):
+        rows, cols = max(2, min(rows, 500)), max(10, min(cols, 1000))
+        if (rows, cols) == (self.rows, self.cols):
+            return
+        screens = (self.main, self.screen) if self.alt else (self.main,)
+        for screen in screens:
+            for r in screen:
+                r[2] = False  # no longer wrapped where it was: the program redraws for the new width
+                if cols > self.cols:
+                    r[0] += [" "] * (cols - self.cols)
+                    r[1] += [PLAIN] * (cols - self.cols)
+                else:
+                    if r[0][cols - 1:cols] == [""]:
+                        r[0][cols - 1] = " "  # a wide character cut in half
+                    del r[0][cols:], r[1][cols:]
+        self.cols = cols
+        for screen in screens:
+            cur = screen is self.screen
+            while len(screen) > rows:  # keep the cursor's line: drop blank lines under it first, then lines above
+                if (not cur or len(screen) - 1 > self.y) and not self.runs(screen[-1]):
+                    screen.pop()
+                else:
+                    row = screen.pop(0)
+                    if screen is self.main:
+                        self.lines.append((self.runs(row), row[2]))
+                    if cur:
+                        self.y = max(0, self.y - 1)
+            screen += [self.blank() for _ in range(rows - len(screen))]
+        self.rows, self.top, self.bottom = rows, 0, rows - 1
+        self.x, self.y, self.wrap = min(self.x, cols - 1), min(self.y, rows - 1), False
+        del self.lines[:-self.KEEP]
+
+    @staticmethod
+    def runs(row):
+        """A row as (text, style) runs, without the blank cells at its end (unless its text goes on below)."""
+        chars, styles, out = row[0], row[1], []
+        end = len(chars)
+        while end and not row[2] and chars[end - 1] in (" ", "") and styles[end - 1][1] is None \
+                and not styles[end - 1][2] & (UNDERLINE | INVERSE | STRIKE):
+            end -= 1
+        start = 0
+        for i in range(1, end + 1):
+            if i == end or styles[i] != styles[start]:
+                out.append(("".join(chars[start:i]), styles[start]))
+                start = i
+        return out
+
+    def snapshot(self, want):
+        """The last `want` lines, scrollback included, as runs, and whether there is more before them. Rows the
+        terminal wrapped are joined again: the phone wraps them to its own width."""
+        with self.lock:
+            screen = [(self.runs(r), r[2]) for r in self.screen]
+            if self.cursor:  # a block on the cursor's cell, the colors swapped
+                chars, styles, wrapped = self.screen[self.y]
+                x, styles = self.x - (chars[self.x] == "" and self.x > 0), list(styles)
+                styles[x] = styles[x][:2] + (styles[x][2] ^ INVERSE,)
+                screen[self.y] = (self.runs([chars, styles, wrapped]), wrapped)
+            while len(screen) > self.y + 1 and not screen[-1][0]:
+                screen.pop()  # nothing under the cursor yet
+            k = 0 if self.alt else max(0, want - len(screen))
+            back = self.lines[-k:] if k else []
+            more = len(screen) > want or not self.alt and len(self.lines) > k
+            out, joined = [], False
+            for runs, wrapped in back + screen:
+                if joined:
+                    out[-1] = out[-1] + runs
+                else:
+                    out.append(runs)
+                joined = wrapped
+            return out[-want:], more, self.version
+
+
+def css_color(c, pal):
+    if c is None or isinstance(c, str):
+        return c
+    if c < 16:
+        return pal[c]
+    if c < 232:
+        c -= 16
+        return "#" + "".join("%02x" % (0 if v == 0 else 55 + 40 * v) for v in (c // 36, c // 6 % 6, c % 6))
+    return "#" + "%02x" % (8 + 10 * (c - 232)) * 3
+
+
+def css_runs(runs, scheme):
+    """Runs for the page: [text, fg, bg, attrs], colors as CSS in the page's light or dark palette."""
+    fg0, bg0, pal = PALETTES[scheme]
+    out = []
+    for text, (fg, bg, at) in runs:
+        fg, bg = css_color(fg, pal), css_color(bg, pal)
+        if at & INVERSE:
+            fg, bg = bg or bg0, fg or fg0
+        out.append([text, fg, bg, at & ~INVERSE])
+    return out
+
+
+# --- phone access: a page for your phone, served on 127.0.0.1 and reached through your own HTTPS server ---
+REMOTE = os.path.join(CONFIG, "remote.json")  # on/off, port, password hash; readable only by you
+KEYS = {"esc": b"\x1b", "enter": b"\r", "up": b"\x1b[A", "down": b"\x1b[B", "left": b"\x1b[D", "right": b"\x1b[C",
+        "tab": b"\t", "shift-tab": b"\x1b[Z", "ctrl-c": b"\x03", "1": b"1", "2": b"2", "3": b"3"}
+CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
+PWA_MANIFEST = json.dumps({"name": "Termwatch", "short_name": "Termwatch", "start_url": "/", "scope": "/",
+                           "display": "standalone", "background_color": "#191918", "theme_color": "#191918",
+                           "icons": [{"src": "/icon.png", "sizes": "180x180", "type": "image/png"}]}).encode()
+PWA_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Termwatch">
+<meta name="theme-color" content="#FBFAF7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#191918" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" href="/icon.png">
+<title>Termwatch</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #FBFAF7; --fg: #222220; --dim: #6B6963; --line: rgba(34, 34, 32, .14); --raise: #F1EFE9;
+  --ask: #8A6410; --done: #4E7A2A; --err: #B3372E; --focus: #2D5F9A; --tool: #1F7A72; --report: #8A3F8C;
+  --add: rgba(78, 122, 42, .16); --del: rgba(179, 55, 46, .14);
+  --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px;
+  --ui: -apple-system, system-ui, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, "DejaVu Sans Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #191918; --fg: #ECEAE3; --dim: #9A978F; --line: rgba(236, 234, 227, .14); --raise: #242422;
+          --ask: #E3B65A; --done: #8FBF6A; --err: #E5675C; --focus: #6FA8DC; --tool: #5FBFB5; --report: #C792C9;
+          --add: rgba(143, 191, 106, .18); --del: rgba(229, 103, 92, .2); }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.4 var(--ui); -webkit-text-size-adjust: 100%; }
+html { overflow: hidden; }
+html, body, #tabs, #scroll, #new form { overscroll-behavior-y: none; }  /* no rubber band pulling the app at the ends */
+body { position: fixed; top: 0; left: 0; right: 0; display: flex; flex-direction: column; height: 100dvh;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left); }
+[hidden] { display: none !important; }
+main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+h1 { margin: 0; font-size: 20px; font-weight: 650; }
+p { margin: 0; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { min-height: 44px; padding: 0 var(--s4); background: var(--raise); border: 1px solid var(--line);
+  border-radius: 10px; touch-action: manipulation; cursor: pointer; }
+button.primary { background: var(--fg); border-color: var(--fg); color: var(--bg); font-weight: 600; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+header { display: flex; align-items: center; gap: var(--s3); padding: var(--s3) var(--s4);
+  border-bottom: 1px solid var(--line); }
+#banner { padding: var(--s2) var(--s4); background: var(--raise); border-bottom: 1px solid var(--line); font-size: 15px; }
+
+#login { justify-content: center; padding: var(--s5); }
+#login form { display: flex; flex-direction: column; gap: var(--s3); width: 100%; max-width: 360px; margin: 0 auto; }
+#login input { min-height: 44px; padding: 0 var(--s3); background: var(--raise); border: 1px solid var(--line);
+  border-radius: 10px; }
+#login-error { color: var(--err); min-height: 1.4em; }
+.dim { color: var(--dim); }
+
+#usage { margin-left: auto; display: flex; align-items: center; gap: var(--s3); font-size: 13px;
+  font-variant-numeric: tabular-nums; }
+.meter { display: flex; align-items: center; gap: var(--s1); }
+.bar { width: 32px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--done); }
+.meter.warn .bar i { background: var(--ask); }
+.meter.full .bar i { background: var(--err); }
+
+#tabs { flex: 1; overflow-y: auto; margin: 0; padding: 0; list-style: none; }
+#tabs > li { border-bottom: 1px solid var(--line); }
+.open { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto; gap: 0 var(--s3); align-items: start;
+  width: 100%; padding: var(--s3) var(--s4); background: none; border: 0; border-radius: 0; text-align: left; }
+.text { display: flex; flex-direction: column; min-width: 0; }
+.name { font-size: 17px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.where { display: flex; gap: var(--s2); font-size: 14px; color: var(--dim); white-space: nowrap; overflow: hidden; }
+.where span { overflow: hidden; text-overflow: ellipsis; }
+.where span:first-child { flex-shrink: 0; max-width: 60%; }
+.side { display: flex; flex-direction: column; align-items: flex-end; gap: var(--s1); font-size: 13px;
+  color: var(--dim); font-variant-numeric: tabular-nums; }
+.chip { padding: 1px var(--s2); border-radius: 99px; font-size: 12px; font-weight: 650; color: #1D1D1B; background: #CFCCC4; }
+.m-opus { background: #E39A4F; } .m-sonnet { background: #6FA8DC; }
+.m-haiku { background: #8FBF6A; } .m-fable { background: #E5675C; }
+.note { grid-column: 2 / 4; margin-top: var(--s2); font-size: 15px; white-space: pre-line; overflow: hidden;
+  display: -webkit-box; -webkit-line-clamp: 6; -webkit-box-orient: vertical; }
+.st { width: 10px; height: 10px; margin-top: 7px; border-radius: 50%; }
+.st.ask { background: var(--ask); }
+.st.done { background: var(--done); }
+.st.busy { border: 2px solid var(--line); border-top-color: var(--fg); animation: spin .9s linear infinite; }
+.check { margin-top: 1px; font-size: 13px; color: var(--dim); }
+@keyframes spin { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) { .st.busy { animation: none; border-color: var(--dim); } }
+.perm { display: flex; gap: var(--s2); padding: 0 var(--s4) var(--s3) calc(var(--s4) + 24px); }
+.perm button { flex: 1; }
+.agents { margin: 0; padding: 0 0 var(--s2); list-style: none; }
+.agents .open { grid-template-columns: 12px minmax(0, 1fr); min-height: 44px; padding: var(--s2) var(--s4) var(--s2) calc(var(--s4) + 24px); }
+.agents .name { font-size: 15px; font-weight: 500; }
+.empty { padding: var(--s5) var(--s4); color: var(--dim); }
+
+.back { min-width: 44px; padding: 0; background: none; border: 0; font-size: 28px; line-height: 1; }
+#tab header .text { flex: 1; }
+#tab-state { font-size: 14px; color: var(--dim); white-space: nowrap; }
+#tab-state.ask { color: var(--ask); } #tab-state.done { color: var(--done); }
+#bar { display: flex; align-items: center; gap: var(--s2); padding: var(--s2) var(--s4);
+  border-bottom: 1px solid var(--line); }
+#views { display: flex; padding: 2px; background: var(--raise); border: 1px solid var(--line); border-radius: 10px; }
+#views button { min-height: 36px; padding: 0 var(--s3); background: none; border: 0; border-radius: 8px; font-size: 14px; }
+#views button[aria-pressed="true"] { background: var(--bg); box-shadow: 0 0 0 1px var(--line); font-weight: 600; }
+#close { margin-left: auto; min-height: 40px; padding: 0 var(--s3); background: none; border-color: transparent;
+  color: var(--err); font-size: 14px; }
+#ask { padding: var(--s3) var(--s4); background: var(--raise); border-bottom: 1px solid var(--line); }
+#ask p { white-space: pre-line; }
+#ask .perm { padding: var(--s3) 0 0; }
+#scroll { flex: 1; overflow-y: auto; padding: var(--s2) var(--s3); }
+#earlier { display: block; margin: 0 auto var(--s3); min-height: 36px; font-size: 14px; }
+#screen { margin: 0; font: 12px/1.35 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+#screen .b { font-weight: 700; } #screen .d { opacity: .6; } #screen .i { font-style: italic; }
+#screen .u { text-decoration: underline; } #screen .s { text-decoration: line-through; }
+#log { display: flex; flex-direction: column; gap: var(--s3); padding-bottom: var(--s2); font-size: 15px; line-height: 1.45; }
+#log > div { white-space: pre-wrap; overflow-wrap: anywhere; }
+#log .you { padding: var(--s2) var(--s3); background: var(--raise); border-radius: 10px; }
+#log .tool { font: 13px/1.35 var(--mono); color: var(--dim); }
+#log .tool b { color: var(--tool); font-weight: 600; }
+#log .out, #log .err, #log .diff { margin: calc(-1 * var(--s2)) 0 0 var(--s4); font: 12px/1.35 var(--mono);
+  color: var(--dim); }
+#log .err { color: var(--err); }
+#log .diff { color: var(--fg); }
+#log .out > span, #log .err > span, #log .diff > span { display: block; }
+#log .add { background: var(--add); } #log .del { background: var(--del); } #log .hunk { color: var(--dim); }
+#log .more { min-height: 36px; padding: 0; background: none; border: 0; color: var(--focus); font: 14px var(--ui); }
+#log .report b { display: block; color: var(--report); }
+#log .empty { padding: 0; }
+.md > * + * { margin-top: var(--s2); }
+.md > .li + .li { margin-top: 2px; }
+.md h3, .md h4, .md h5, .md h6 { margin: 0; font-size: 16px; font-weight: 650; }
+.md > * + :is(h3, h4, h5, h6) { margin-top: var(--s3); }
+.md code { padding: 0 3px; background: var(--raise); border-radius: 4px; font: 13px/1.35 var(--mono); }
+.md pre { margin: 0; padding: var(--s2) var(--s3); overflow-x: auto; background: var(--raise); border-radius: 8px;
+  font: 12px/1.4 var(--mono); white-space: pre; }
+.md .li { display: flex; gap: var(--s2); }
+.md .li > .dim { flex-shrink: 0; min-width: 1em; }
+.md blockquote { margin: 0; padding-left: var(--s3); border-left: 3px solid var(--line); color: var(--dim); }
+.md hr { margin: var(--s3) 0; border: 0; border-top: 1px solid var(--line); }
+.md .table { overflow-x: auto; }
+.md table { border-collapse: collapse; font-size: 14px; overflow-wrap: normal; }
+.md th, .md td { padding: var(--s1) var(--s2); border: 1px solid var(--line); text-align: left; vertical-align: top; }
+.md th { background: var(--raise); font-weight: 600; }
+.md a { color: var(--focus); }
+footer { display: flex; flex-direction: column; gap: var(--s2); border-top: 1px solid var(--line);
+  padding: var(--s2) var(--s3) calc(var(--s2) + env(safe-area-inset-bottom)); }
+#new form { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: var(--s4);
+  padding: var(--s4) var(--s4) calc(var(--s4) + env(safe-area-inset-bottom)); }
+#new label { display: flex; flex-direction: column; gap: var(--s1); font-size: 14px; color: var(--dim); }
+#new select, #new input, #new textarea { min-height: 44px; padding: 0 var(--s3); background: var(--raise);
+  border: 1px solid var(--line); border-radius: 10px; color: var(--fg); font-size: 16px; }
+#new textarea { padding: 10px var(--s3); resize: vertical; }
+#keys { display: flex; gap: var(--s1); overflow-x: auto; }
+#keys button { flex: 1 0 auto; min-width: 36px; min-height: 40px; padding: 0 var(--s2); font-size: 15px; }
+#send { position: relative; display: flex; align-items: flex-end; gap: var(--s2); }
+#msg { flex: 1; max-height: 40vh; padding: 10px var(--s3); background: var(--raise); border: 1px solid var(--line);
+  border-radius: 10px; font-size: 16px; line-height: 1.35; resize: none; }
+#msg.direct, #hint { font-family: var(--mono); }
+#hint { position: absolute; left: calc(var(--s3) + 1px); top: 11px; font-size: 16px; line-height: 1.35;
+  color: var(--dim); pointer-events: none; }
+</style>
+</head>
+<body>
+<p id="banner" role="status" hidden></p>
+<main id="login" hidden>
+  <form id="login-form">
+    <h1>Termwatch</h1>
+    <p class="dim">Sign in to follow and answer your Claude Code tabs.</p>
+    <input type="text" autocomplete="username" value="Termwatch" aria-hidden="true" tabindex="-1"
+      style="position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none">
+    <input id="password" type="password" autocomplete="current-password" placeholder="Password" aria-label="Password" required>
+    <button class="primary">Sign in</button>
+    <p id="login-error" role="alert"></p>
+  </form>
+</main>
+<main id="list" hidden>
+  <header><h1>Termwatch</h1><div id="usage"></div></header>
+  <ul id="tabs"></ul>
+  <footer><button id="new-open">New session</button></footer>
+</main>
+<main id="new" hidden>
+  <header><button id="new-back" class="back" aria-label="All tabs">&lsaquo;</button><h1>New session</h1></header>
+  <form id="new-form">
+    <label>Folder<select id="new-dir"></select></label>
+    <label id="new-path-row" hidden>Path on your computer
+      <input id="new-path" placeholder="~/projects/app" autocapitalize="off" autocorrect="off" spellcheck="false">
+      <span>Claude asks whether you trust a folder it hasn't opened before. Tap Enter in the tab to trust it.</span>
+    </label>
+    <label>Open<select id="new-kind"><option value="claude">Claude</option><option value="shell">Terminal</option></select></label>
+    <label id="new-mode-row">Permissions<select id="new-mode"></select></label>
+    <label><span id="new-text-label">First message (optional)</span><textarea id="new-text" rows="3"></textarea></label>
+    <button id="new-start" class="primary">Start</button>
+  </form>
+</main>
+<main id="tab" hidden>
+  <header>
+    <button id="back" class="back" aria-label="All tabs">&lsaquo;</button>
+    <div class="text"><span id="tab-name" class="name"></span><span id="tab-where" class="where"></span></div>
+    <span id="tab-state"></span>
+  </header>
+  <div id="bar">
+    <div id="views" role="group" aria-label="Show">
+      <button data-view="chat" aria-pressed="false">Chat</button><button data-view="term" aria-pressed="true">Terminal</button>
+    </div>
+    <button id="close">Close tab</button>
+  </div>
+  <section id="ask" hidden>
+    <p id="ask-text"></p>
+    <div class="perm" id="answer"><button id="deny">Deny</button><button id="allow" class="primary">Allow</button></div>
+  </section>
+  <div id="scroll">
+    <button id="earlier" hidden>Show earlier messages</button><div id="log"></div><pre id="screen"></pre>
+  </div>
+  <footer id="input">
+    <div id="keys">
+      <button data-key="esc">Esc</button><button data-key="left" aria-label="Left">&larr;</button>
+      <button data-key="up" aria-label="Up">&uarr;</button><button data-key="down" aria-label="Down">&darr;</button>
+      <button data-key="right" aria-label="Right">&rarr;</button><button data-key="enter">Enter</button>
+      <button data-key="1">1</button><button data-key="2">2</button><button data-key="3">3</button>
+      <button data-key="tab">Tab</button>
+      <button data-key="shift-tab" aria-label="Shift+Tab: next permission mode">&#8679;Tab</button>
+      <button data-key="ctrl-c" aria-label="Control+C: stop">^C</button>
+    </div>
+    <form id="send">
+      <span id="hint" hidden>Type into the terminal</span>
+      <textarea id="msg" rows="1" aria-label="Message" autocomplete="off"></textarea>
+      <button id="post" class="primary">Send</button>
+    </form>
+  </footer>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>
+"""
+PWA_JS = r""""use strict";
+const $ = (id) => document.getElementById(id);
+const OFFLINE = "Can't reach Termwatch. Check that it is running on your computer with web access on.";
+const STATES = {ask: "Needs you", done: "Finished", busy: "Working"};
+let state = null, stateKey = "", tab = null, ticking = false, bannerTimer = 0;
+let rows = 400, bytes = 1 << 18, logSize = -1, shown = null;  // what the open tab shows, and how much of it
+let view = localStorage.getItem("view") || "term", termV = "", termScheme = "";  // Chat or Terminal, and its version
+const expanded = new Set();  // tool results you opened in full
+// In the Terminal, keys go to the tab as you type them. The box keeps the line you are typing, after a character
+// you don't see: Backspace in an empty box would send nothing, and it must reach text the tab already had.
+const PAD = "\u200b";
+let direct = null, typed = "", live = 0, loops = 0, sending = false;
+const outbox = [];
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const termOn = (t) => !!t && (t.kind === "shell" || view === "term");
+let stale = false, touching = false;  // a Terminal change you haven't seen; your finger on the screen
+const atEnd = () => {
+  const box = $("scroll");
+  return box.scrollHeight - box.scrollTop - box.clientHeight < 16;
+};
+const clearLine = () => {
+  $("msg").value = typed = PAD;
+  $("hint").hidden = false;
+};
+
+function show(id) {
+  for (const m of document.querySelectorAll("main")) m.hidden = m.id !== id;
+}
+
+function banner(text, secs) {
+  clearTimeout(bannerTimer);
+  $("banner").textContent = text;
+  $("banner").hidden = !text;
+  if (text && secs) bannerTimer = setTimeout(() => banner(""), secs * 1000);
+}
+
+async function api(path, body) {
+  const opts = body === undefined ? {} :
+    {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)};
+  let r;
+  try {
+    r = await fetch(path, opts);
+  } catch {
+    throw new Error(OFFLINE);
+  }
+  if (r.status >= 502) throw new Error(OFFLINE);  // your server answers so when Termwatch or the tunnel is down
+  const data = await r.json().catch(() => ({}));
+  if (r.status === 401 && path !== "/api/login") {
+    show("login");
+    throw new Error("");
+  }
+  if (!r.ok) throw new Error(data.error || `Termwatch answered ${r.status}.`);
+  return data;
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined && text !== null) e.textContent = text;
+  return e;
+}
+
+// The folder's own name matters most: "…/termwatch" rather than "~/Desktop/te…".
+const folder = (d) => (d && d.length > 22 ? "\u2026/" + d.split("/").pop() : d);
+
+function where(parts, w = el("span", "where")) {
+  w.replaceChildren(...parts.filter(Boolean).map((p) => el("span", "", p)));
+  return w;
+}
+
+function dot(status, agent) {
+  const d = agent && status === "done" ? el("span", "check", "✓") : el("span", `st ${status}`);
+  d.setAttribute("role", "img");
+  d.setAttribute("aria-label", STATES[status] || "Idle");
+  return d;
+}
+
+function permButtons(t) {
+  const box = el("div", "perm");
+  for (const [label, answer] of [["Deny", "deny"], ["Allow", "allow"]]) {
+    const b = el("button", answer === "allow" ? "primary" : "", label);
+    b.onclick = () => act("/api/permit", {tab: t.id, token: t.perm, answer});
+    box.append(b);
+  }
+  return box;
+}
+
+function row(t, agent) {
+  const li = el("li"), open = el("button", "open"), text = el("span", "text");
+  text.append(el("span", "name", t.label), where(agent ? [t.type] : [folder(t.dir), t.branch]));
+  open.append(dot(t.status, agent), text);
+  if (!agent) {
+    const side = el("span", "side");
+    if (t.model) {
+      const fam = ["opus", "sonnet", "haiku", "fable"].find((f) => t.model.toLowerCase().includes(f)) || "other";
+      side.append(el("span", `chip m-${fam}`, t.model));
+    }
+    if (typeof t.ctx === "number") {
+      const ctx = el("span", "", `${Math.round(t.ctx)}%`);
+      ctx.setAttribute("aria-label", `Context ${Math.round(t.ctx)}% used`);
+      side.append(ctx);
+    }
+    open.append(side);
+    if (t.note) open.append(el("span", "note", t.note));
+  }
+  open.onclick = () => openTab(t.id);
+  li.append(open);
+  if (!agent && t.perm) li.append(permButtons(t));
+  if (!agent && t.agents.length) {
+    const ul = el("ul", "agents");
+    ul.append(...t.agents.map((a) => row(a, true)));
+    li.append(ul);
+  }
+  return li;
+}
+
+function renderList(s) {
+  const u = $("usage");
+  u.replaceChildren();
+  for (const l of s.limits) {
+    const m = el("span", "meter" + (l.used >= 95 ? " full" : l.used >= 80 ? " warn" : ""));
+    const bar = el("span", "bar"), fill = el("i");
+    fill.style.width = `${Math.min(l.used, 100)}%`;
+    bar.append(fill);
+    m.setAttribute("aria-label", `${l.title}: ${Math.round(l.used)}% used${l.resets ? ", " + l.resets : ""}`);
+    m.append(el("span", "dim", l.name), bar, el("span", "", `${Math.round(l.used)}%`));
+    u.append(m);
+  }
+  if (typeof s.cost === "number") u.append(el("span", "dim", `$${s.cost.toFixed(2)}`));
+  $("tabs").replaceChildren(...s.tabs.map((t) => row(t, false)));
+  if (!s.tabs.length) $("tabs").append(el("li", "empty", "No tabs open. Open one in Termwatch on your computer."));
+}
+
+function find(id) {
+  for (const t of state ? state.tabs : []) {
+    if (t.id === id) return t;
+    const a = t.agents.find((x) => x.id === id);
+    if (a) return {...a, kind: "agent", parent: t};
+  }
+  return null;
+}
+
+function renderTab() {
+  const t = find(tab);
+  if (!t) {
+    back();
+    banner("That tab was closed.", 6);
+    return;
+  }
+  $("tab-name").textContent = t.label;
+  where(t.kind === "agent" ? [t.type, "in " + t.parent.label] : [folder(t.dir), t.branch], $("tab-where"));
+  $("tab-state").textContent = STATES[t.status] || "";
+  $("tab-state").className = t.status;
+  $("ask").hidden = !t.perm && t.status !== "ask";
+  $("ask-text").textContent = t.note;
+  $("answer").hidden = !t.perm;
+  const v = t.kind === "shell" ? "term" : view;
+  $("views").hidden = t.kind === "shell";
+  for (const b of $("views").children) b.setAttribute("aria-pressed", String(b.dataset.view === v));
+  $("log").hidden = v !== "chat";
+  $("screen").hidden = v !== "term";
+  $("close").hidden = t.kind === "agent";
+  $("input").hidden = t.kind === "agent";
+  const d = t.kind !== "agent" && v === "term";
+  if (d !== direct) {
+    const m = $("msg");
+    direct = d;
+    m.value = typed = d ? PAD : "";
+    m.classList.toggle("direct", d);
+    m.autocapitalize = d ? "off" : "sentences";
+    m.setAttribute("autocorrect", d ? "off" : "on");
+    m.spellcheck = !d;
+    m.placeholder = d ? "" : "Message Claude";
+    m.setAttribute("aria-label", d ? "Type into the terminal" : "Message");
+    m.setAttribute("wrap", d ? "off" : "soft");
+    $("hint").hidden = !d;
+    $("post").hidden = d;
+    grow();
+  }
+}
+
+// Claude draws rules and boxes as wide as the terminal on your computer: shorten them for the phone.
+const tidy = (s) => s.replace(/([─━═])\1{23,}/g, (m, c) => c.repeat(24)).replace(/ {3,}([│┃║])$/gm, " $1");
+
+// Claude writes Markdown. It becomes elements made here, never HTML from the message; links go to http(s) only.
+const INLINE = /`([^`]+)`|\*\*(.+?)\*\*|\*([^*\s](?:[^*]*[^*\s])?)\*|\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g;
+const BLOCK = /^\s*(```|~~~|#{1,6}\s|>|[-*+]\s|\d+[.)]\s|\||([-*_])(\s*\2){2,}\s*$)/;
+const ROW = /^\s*\|.*\|\s*$/;
+const cells = (row) => row.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
+
+function inline(s) {
+  const out = [];
+  let at = 0;
+  for (const m of s.matchAll(INLINE)) {
+    out.push(s.slice(at, m.index));
+    at = m.index + m[0].length;
+    if (m[1] !== undefined) {
+      out.push(el("code", "", m[1]));
+    } else if (m[5] !== undefined) {
+      const a = el("a", "", m[4]);
+      a.href = m[5];
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      out.push(a);
+    } else {
+      const e = el(m[2] !== undefined ? "strong" : "em");
+      e.append(...inline(m[2] ?? m[3]));
+      out.push(e);
+    }
+  }
+  out.push(s.slice(at));
+  return out;
+}
+
+function markdown(text, box) {
+  const lines = text.split("\n");
+  const add = (tag, s, parent = box) => {
+    const e = el(tag);
+    e.append(...inline(s));
+    parent.append(e);
+    return e;
+  };
+  for (let i = 0, m; i < lines.length;) {
+    const line = lines[i];
+    if ((m = line.match(/^\s*(```|~~~)/))) {
+      const code = [];
+      for (i++; i < lines.length && !lines[i].trim().startsWith(m[1]); i++) code.push(lines[i]);
+      box.append(el("pre", "", code.join("\n")));
+      i++;
+    } else if ((m = line.match(/^(#{1,6})\s+(.+)$/))) {
+      add(`h${Math.min(m[1].length + 2, 6)}`, m[2]);
+      i++;
+    } else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
+      box.append(el("hr"));
+      i++;
+    } else if (ROW.test(line) && /^[\s|:-]+$/.test(lines[i + 1] || "") && lines[i + 1].includes("-")) {
+      const wrap = el("div", "table"), table = el("table"), head = el("tr");
+      for (const c of cells(line)) add("th", c, head);
+      table.append(head);
+      for (i += 2; i < lines.length && ROW.test(lines[i]); i++) {
+        const tr = el("tr");
+        for (const c of cells(lines[i])) add("td", c, tr);
+        table.append(tr);
+      }
+      wrap.append(table);
+      box.append(wrap);
+    } else if ((m = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/))) {
+      const li = el("div", "li"), body = el("span");
+      li.style.paddingLeft = `${Math.min(Math.floor(m[1].length / 2), 4) * 16}px`;
+      body.append(...inline(m[3]));
+      li.append(el("span", "dim", /\d/.test(m[2]) ? m[2] : "•"), body);
+      box.append(li);
+      i++;
+    } else if (/^\s*>/.test(line)) {
+      const quote = [];
+      for (; i < lines.length && /^\s*>/.test(lines[i]); i++) quote.push(lines[i].replace(/^\s*>\s?/, ""));
+      add("blockquote", quote.join("\n"));
+    } else if (line.trim()) {
+      const para = [line];
+      for (i++; i < lines.length && lines[i].trim() && !BLOCK.test(lines[i]); i++) para.push(lines[i]);
+      add("p", para.join("\n"));
+    } else {
+      i++;
+    }
+  }
+  return box;
+}
+
+// A tool's result shows its first lines; the rest opens with a tap and stays open while the conversation goes on.
+function fold(e, kind, text) {
+  const lines = text.split("\n"), key = `${kind}${lines.length}${text.slice(0, 120)}`;
+  const all = lines.length <= 8 || expanded.has(key);
+  for (const ln of all ? lines : lines.slice(0, 6)) {
+    e.append(el("span", kind !== "diff" ? "" : ln[0] === "+" ? "add" : ln[0] === "-" ? "del"
+      : ln.startsWith("@@") || ln[0] === "\u2026" ? "hunk" : "", ln || " "));
+  }
+  if (!all) {
+    const b = el("button", "more", `Show ${lines.length - 6} more lines`);
+    b.onclick = () => {
+      expanded.add(key);
+      e.replaceChildren();
+      fold(e, kind, text);
+    };
+    e.append(b);
+  }
+}
+
+// What a tab's terminal shows, colors included. Runs are [text, color, background, attributes].
+const ATTRS = [[1, "b"], [2, "d"], [4, "i"], [8, "u"], [32, "s"]];
+function termLines(lines) {
+  const frag = document.createDocumentFragment();
+  lines.forEach((runs, i) => {
+    if (i) frag.append("\n");
+    for (const [text, fg, bg, at] of runs) {
+      if (!fg && !bg && !at) {
+        frag.append(tidy(text));
+        continue;
+      }
+      const s = el("span", ATTRS.filter(([bit]) => at & bit).map(([, c]) => c).join(" "), tidy(text));
+      if (fg) s.style.color = fg;
+      if (bg) s.style.background = bg;
+      frag.append(s);
+    }
+  });
+  return frag;
+}
+
+function logItem([kind, text, detail]) {
+  const e = el("div", kind);
+  if (kind === "out" || kind === "err" || kind === "diff") fold(e, kind, text);
+  else if (kind === "tool") e.append(el("b", "", text), detail ? " " + detail : "");
+  else if (kind === "report") e.append(el("b", "", "Report"), markdown(text, el("div", "md")));
+  else if (kind === "claude") markdown(text, e).classList.add("md");
+  else e.textContent = text;
+  return e;
+}
+
+// Chat: the conversation from Claude Code's transcript. Terminal: what the tab's terminal shows. Both are kept
+// on your computer whether or not the tab is on screen there, and while the screen is off.
+async function loadView(wait = false, force = false) {
+  const id = tab, t = find(tab);
+  if (!t) return;
+  const term = termOn(t);
+  const scheme = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  const q = `tab=${encodeURIComponent(id)}`;
+  const r = await api(term ? `/api/term?${q}&lines=${rows}&scheme=${scheme}&v=${scheme === termScheme ? termV : ""}`
+    + (wait ? "&wait=1" : "") : `/api/log?${q}&bytes=${bytes}&size=${logSize}`);
+  if (id !== tab || r.same || term !== termOn(find(id)) || term && typeof shown === "number" && r.v < shown) return;
+  const box = $("scroll");
+  const bottom = shown === null || atEnd() && !touching;
+  if (term && !bottom && !force) {  // you are reading back: the screen waits until you are at its end again
+    [termV, termScheme, stale] = [String(r.v), scheme, true];
+    return;
+  }
+  $("earlier").hidden = !r.more;
+  const fromEnd = box.scrollHeight - box.scrollTop;
+  if (term) {
+    [termV, termScheme, shown] = [String(r.v), scheme, r.v];
+    $("screen").replaceChildren(r.started ? termLines(r.lines) : "This tab hasn't started yet. Send something to start it.");
+  } else {
+    logSize = r.size;
+    shown = r.items;
+    const items = r.items.filter(([kind, text]) => text || kind === "tool");
+    $("log").replaceChildren(...items.map(logItem));
+    if (!items.length) $("log").append(el("p", "empty dim", "No messages yet."));
+  }
+  if (bottom) box.scrollTop = box.scrollHeight;
+  else if (force) box.scrollTop = box.scrollHeight - fromEnd;  // earlier lines came in above: you keep your place
+}
+
+// The Terminal stays current: the next look waits on your computer until the screen changes, then comes back.
+async function follow(again = false) {
+  if (live && !again) return;
+  const me = live = ++loops;
+  while (live === me && termOn(find(tab)) && !document.hidden && $("login").hidden) {
+    const start = Date.now();
+    try {
+      await loadView(true);
+    } catch {
+      await sleep(2000);  // the banner comes from tick()
+    }
+    await sleep(200 - (Date.now() - start));  // at most five looks a second while Claude writes
+  }
+  if (live === me) live = 0;
+}
+
+// Keys and typing reach the tab one request at a time, in the order you pressed them.
+async function send(body) {
+  outbox.push(body);
+  if (sending) return;
+  sending = true;
+  while (outbox.length) {
+    const b = outbox.shift();
+    while (b.raw && outbox[0] && outbox[0].raw && outbox[0].tab === b.tab) b.text += outbox.shift().text;
+    try {
+      await api(b.key ? "/api/key" : "/api/send", b);
+    } catch (e) {
+      outbox.length = 0;
+      if (direct) clearLine();
+      if (e.message) banner(e.message, 6);
+    }
+  }
+  sending = false;
+  setTimeout(tick, 300);
+}
+
+async function tick() {
+  if (ticking || document.hidden || !$("login").hidden) return;
+  ticking = true;
+  try {
+    const s = await api("/api/state");
+    if ($("banner").textContent === OFFLINE) banner("");
+    const key = JSON.stringify(s);
+    if (key !== stateKey) {  // rebuilt only on a change, so a tap never lands on a button being replaced
+      stateKey = key;
+      state = s;
+      renderList(s);
+      if (tab) renderTab();
+    }
+    if (tab && termOn(find(tab))) follow();
+    else if (tab) await loadView();
+  } catch (e) {
+    if (e.message) banner(e.message);
+  } finally {
+    ticking = false;
+  }
+}
+
+async function act(path, body) {
+  try {
+    await api(path, body);
+  } catch (e) {
+    if (e.message) banner(e.message, 6);
+    return false;
+  }
+  setTimeout(tick, 300);
+  return true;
+}
+
+function openTab(id, push = true) {
+  tab = id;
+  rows = 400;
+  bytes = 1 << 18;
+  logSize = -1;
+  termV = "";
+  shown = null;
+  $("screen").textContent = "";
+  $("log").replaceChildren();
+  $("msg").value = "";
+  if (push) history.pushState({tab: id}, "");
+  show("tab");
+  direct = null;
+  renderTab();
+  tick();
+  follow(true);
+}
+
+function back() {
+  tab = null;
+  show("list");
+}
+
+const grow = () => {
+  const m = $("msg");
+  m.style.height = "auto";
+  m.style.height = `${m.scrollHeight}px`;
+};
+
+$("login-form").onsubmit = async (e) => {
+  e.preventDefault();
+  $("login-error").textContent = "";
+  try {
+    await api("/api/login", {password: $("password").value});
+  } catch (err) {
+    $("login-error").textContent = err.message;
+    return;
+  }
+  $("password").value = "";
+  stateKey = "";
+  show(tab ? "tab" : "list");
+  tick();
+  follow(true);
+};
+async function openNew(push = true) {
+  if (push) history.pushState({new: true}, "");
+  tab = null;
+  show("new");
+  let r;
+  try {
+    r = await api("/api/new");
+  } catch (e) {
+    if (e.message) banner(e.message, 6);
+    return;
+  }
+  const dir = $("new-dir"), mode = $("new-mode"), keep = [dir.value, mode.value || "auto"];
+  const option = (value, label) => Object.assign(el("option", "", label), {value});
+  dir.replaceChildren(...r.folders.map((f) => option(f, f)), option("", "Other folder…"));
+  mode.replaceChildren(...r.modes.map(([value, label]) => option(value, label)));
+  if (r.folders.includes(keep[0])) dir.value = keep[0];
+  mode.value = keep[1];
+  newForm();
+}
+
+function newForm() {
+  const shell = $("new-kind").value === "shell", other = $("new-dir").value === "";
+  $("new-path-row").hidden = !other;
+  $("new-path").required = other;
+  $("new-mode-row").hidden = shell;
+  $("new-text-label").textContent = shell ? "Command (optional)" : "First message (optional)";
+}
+
+$("new-dir").onchange = $("new-kind").onchange = newForm;
+$("new-open").onclick = () => openNew();
+$("new-back").onclick = () => (history.state && history.state.new ? history.back() : back());
+$("new-form").onsubmit = async (e) => {
+  e.preventDefault();
+  $("new-start").disabled = true;
+  try {
+    const r = await api("/api/open", {kind: $("new-kind").value, dir: $("new-dir").value || $("new-path").value,
+                                      mode: $("new-mode").value, text: $("new-text").value});
+    state = await api("/api/state");  // the new tab, before its page opens
+    stateKey = JSON.stringify(state);
+    renderList(state);
+    $("new-text").value = "";
+    history.replaceState({tab: r.tab}, "");
+    openTab(r.tab, false);
+  } catch (err) {
+    if (err.message) banner(err.message, 6);
+  } finally {
+    $("new-start").disabled = false;
+  }
+};
+$("back").onclick = () => (history.state && history.state.tab ? history.back() : back());
+window.onpopstate = () => {
+  const s = history.state || {};
+  if (s.tab) openTab(s.tab, false);
+  else if (s.new) openNew(false);
+  else back();
+};
+$("keys").onclick = (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  if (direct) {
+    clearLine();  // the tab's line changes in ways the box can't follow
+    toEnd();
+  }
+  send({tab, key: b.dataset.key});
+};
+$("keys").onpointerdown = $("keys").onmousedown = (e) => e.preventDefault();  // the keyboard stays open
+$("screen").onclick = () => direct && !getSelection().toString() && $("msg").focus();
+$("allow").onclick = () => act("/api/permit", {tab, token: find(tab).perm, answer: "allow"});
+$("deny").onclick = () => act("/api/permit", {tab, token: find(tab).perm, answer: "deny"});
+$("views").onclick = (e) => {
+  const b = e.target.closest("button");
+  if (!b || b.dataset.view === view) return;
+  view = b.dataset.view;
+  localStorage.setItem("view", view);
+  [termV, logSize, shown] = ["", -1, null];
+  renderTab();
+  if (termOn(find(tab))) follow(true);
+  else loadView().catch((err) => err.message && banner(err.message, 6));
+};
+$("close").onclick = async () => {
+  const t = find(tab);
+  const what = t && t.kind === "shell" ? "Its terminal stops." : "Claude stops in this tab.";
+  if (t && confirm(`Close ${t.label}? ${what}`) && await act("/api/close", {tab})) $("back").onclick();
+};
+$("earlier").onclick = () => {
+  rows = Math.min(rows * 4, 20000);
+  bytes = Math.min(bytes * 4, 1 << 26);
+  logSize = -1;
+  termV = "";
+  loadView(false, true).catch((e) => e.message && banner(e.message, 6));
+};
+const caughtUp = () => {  // back at the end of the Terminal: what changed meanwhile
+  if (!stale || touching || !atEnd()) return;
+  stale = false;
+  termV = "";
+  loadView().catch(() => {});
+};
+const toEnd = () => {  // typing takes you to the end, as in a terminal
+  $("scroll").scrollTop = $("scroll").scrollHeight;
+  caughtUp();
+};
+$("scroll").addEventListener("scroll", caughtUp, {passive: true});
+$("scroll").addEventListener("touchstart", () => (touching = true), {passive: true});
+for (const end of ["touchend", "touchcancel"]) {
+  $("scroll").addEventListener(end, () => {
+    touching = false;
+    caughtUp();
+  }, {passive: true});
+}
+$("msg").oninput = () => {
+  const m = $("msg");
+  if (direct) {  // what changed in the box since the last keys: Backspace to where it differs, then the rest
+    const v = m.value;
+    let same = 0;
+    while (same < typed.length && typed[same] === v[same]) same++;
+    const keys = "\x7f".repeat(typed.length - same) + v.slice(same).replaceAll(PAD, "");
+    if (keys.includes("\n") || !v.startsWith(PAD)) m.value = PAD;  // a line sent, or Backspace past the box
+    typed = m.value;
+    $("hint").hidden = typed !== PAD;
+    if (keys) toEnd();
+    if (keys) send({tab, raw: true, text: keys.replace(/\r?\n/g, "\r").replace(/[\u2018\u2019]/g, "'")
+      .replace(/[\u201c\u201d]/g, '"')});  // the phone's curly quotes would break a command
+  } else {
+    grow();
+  }
+};
+$("send").onsubmit = async (e) => {
+  e.preventDefault();
+  if ($("msg").value.trim() && await act("/api/send", {tab, text: $("msg").value})) {
+    $("msg").value = "";
+    grow();
+  }
+};
+
+const vv = window.visualViewport;
+if (vv) {
+  const fit = () => {
+    document.body.style.height = `${vv.height}px`;
+    document.body.style.transform = vv.offsetTop ? `translateY(${vv.offsetTop}px)` : "";
+  };
+  vv.addEventListener("resize", fit);
+  vv.addEventListener("scroll", fit);
+  fit();
+}
+document.addEventListener("touchmove", (e) => {  // dragging the header or the keys doesn't pull the page
+  if (!e.target.closest("#tabs, #scroll, #new form, #keys, #msg")) e.preventDefault();
+}, {passive: false});
+
+history.replaceState(null, "");
+show("list");
+tick();
+setInterval(tick, 1500);
+document.addEventListener("visibilitychange", () => {
+  tick();
+  if (!document.hidden) follow(true);
+});
+"""
+
+
+def read_log(path, agent, size, want):
+    """The end of a transcript (the last `want` bytes) as transcript_items, or {"same": True} if it hasn't grown
+    since the phone's last look (`size`)."""
+    try:
+        with open(path, "rb") as f:
+            end = os.fstat(f.fileno()).st_size
+            if end == size:
+                return {"same": True}
+            start = max(0, end - want)
+            f.seek(start)
+            data = f.read(end - start)
+    except OSError:  # no conversation yet
+        return {"items": [], "size": -1, "more": False}
+    if start:
+        data = data[data.find(b"\n") + 1:]  # the first line is cut
+    seen = {"agent": agent, "prompted": bool(start), "hidden": set()}
+    items = []
+    for line in data.splitlines():
+        try:
+            items += transcript_items(json.loads(line), seen, full=True)
+        except (ValueError, AttributeError, TypeError):
+            pass
+    return {"items": items, "size": end, "more": start > 0}
+
+
+def on_main(fn, *args):
+    """Run fn on the GTK thread and return its result: the web server's threads must not touch widgets."""
+    out, done = [], threading.Event()
+
+    def run():
+        try:
+            out.append(fn(*args))
+        finally:
+            done.set()
+        return False
+    GLib.idle_add(run)
+    if not done.wait(10) or not out:
+        raise RuntimeError(f"{fn.__name__} did not answer")
+    return out[0]
+
+
+def scrypt(password, salt):
+    return hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=2 ** 14, r=8, p=1).hex()
+
+
+def app_icon():
+    """The app icon as a 180 px PNG on its own dark background: what iOS puts on the home screen."""
+    dirs = [os.path.join(os.path.dirname(os.path.realpath(__file__)), "data")]  # run from source
+    dirs += [os.path.join(d, "icons", "hicolor", "scalable", "apps") for d in (GLib.get_user_data_dir(),
+                                                                                *GLib.get_system_data_dirs())]
+    for d in dirs:
+        try:
+            icon = GdkPixbuf.Pixbuf.new_from_file_at_size(os.path.join(d, APP_ID + ".svg"), 180, 180)
+        except GLib.Error:
+            continue
+        png = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, 180, 180)
+        png.fill(0x1C1B19FF)  # the icon's own background, so its transparent corners don't turn black
+        icon.composite(png, 0, 0, 180, 180, 0, 0, 1, 1, GdkPixbuf.InterpType.BILINEAR, 255)
+        return png.save_to_bufferv("png", [], [])[1]
+    return None
+
+
+class Remote:
+    """A small web server on 127.0.0.1 for the phone page. Your own HTTPS server reaches it through an SSH tunnel
+    (see the README). Everything but the page, its manifest and its icon needs the password."""
+
+    def __init__(self, win):
+        self.win, self.server, self.lock, self.fails = win, None, threading.Lock(), []
+        try:
+            with open(REMOTE) as f:
+                cfg = json.load(f)
+        except (OSError, ValueError):
+            cfg = {}
+        self.cfg = cfg if isinstance(cfg, dict) else {}
+        self.icon = app_icon()
+
+    @property
+    def port(self):
+        p = self.cfg.get("port")
+        return p if isinstance(p, int) and 1024 <= p <= 65535 else 8765
+
+    def set(self, **kw):
+        """Save the settings and restart the server with them. Returns what went wrong, or None."""
+        self.cfg.update(kw)
+        os.makedirs(CONFIG, exist_ok=True)
+        fd = os.open(REMOTE + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)  # also when a leftover file had other permissions
+        with os.fdopen(fd, "w") as f:
+            json.dump(self.cfg, f)
+        os.replace(REMOTE + ".tmp", REMOTE)
+        return self.restart()
+
+    def set_password(self, password):
+        salt = secrets.token_hex(16)
+        # A new cookie value too, so every phone signed in with the old password has to sign in again.
+        return self.set(salt=salt, hash=scrypt(password, salt), token=secrets.token_urlsafe(32))
+
+    def restart(self):
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
+        if not (self.cfg.get("on") and self.cfg.get("hash")):
+            return None
+        try:
+            self.server = ThreadingHTTPServer(("127.0.0.1", self.port), self.handler())
+        except OSError as e:
+            return f"Web access is off: port {self.port} is in use ({e.strerror})."
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return None
+
+    def login(self, password):
+        """True or False, or None while locked: 5 wrong passwords in 15 minutes lock everyone out until they age out."""
+        with self.lock:  # one guess at a time
+            now = time.monotonic()
+            self.fails = [t for t in self.fails if now - t < 900]
+            if len(self.fails) >= 5:
+                return None
+            ok = isinstance(password, str) and hmac.compare_digest(scrypt(password, self.cfg["salt"]),
+                                                                   self.cfg["hash"])
+            if not ok:
+                self.fails.append(now)
+            return ok
+
+    def signed_in(self, cookie):
+        m, token = re.search(r"(?:^|;)\s*tw=([^;\s]+)", cookie or ""), self.cfg.get("token")
+        return bool(m and isinstance(token, str)) and hmac.compare_digest(m[1].encode(), token.encode())
+
+    # These run on the GTK thread (on_main).
+    def state(self):
+        """Every tab with its agents, the plan limits and the cost: what the phone's list shows."""
+        w = self.win
+
+        def status(t):
+            return t.need or ("busy" if t.busy else "done" if t.done else "")
+        tabs = [{"id": t.id, "label": t.label, "kind": t.kind, "dir": tilde(t.dir), "branch": t.branch + "*" * t.dirty,
+                 "status": status(t), "note": t.note if t.need else "", "perm": t.perm, "model": t.model, "ctx": t.ctx,
+                 "agents": [{"id": a.id, "label": a.label, "type": a.agent["type"], "status": status(a)}
+                            for a in t.agents]} for t in w.tabs]
+        limits = [{"name": short, "title": name, "used": used, "resets": resets(at)}
+                  for key, short, name in LIMITS for used, at in [limit(w.usage.get(key))] if used is not None]
+        costs = [t.cost for t in w.tabs if isinstance(t.cost, (int, float))]
+        return {"tabs": tabs, "limits": limits, "cost": sum(costs) if costs else None}
+
+    def find(self, tab_id):
+        """A tab or an agent by id: its Screen is read outside the GTK thread, under its own lock."""
+        return next((x for x in self.win.flat() if x.id == tab_id), None)
+
+    def close(self, tab_id):
+        """Close a tab from the phone, which asked you already. Returns what went wrong, or None."""
+        t = self.win.tab_by_id(tab_id)
+        if not t:
+            return "That tab was closed."
+        if len(self.win.tabs) == 1:
+            return "This is your last tab. Closing it would quit Termwatch, and the phone would lose it too."
+        self.win.close_tab(t, ask=False)
+        return None
+
+    def log_source(self, tab_id):
+        """(the transcript to show for this tab, whether it is an agent's), or None for a closed tab."""
+        t = next((x for x in self.win.flat() if x.id == tab_id), None)
+        if not t:
+            return None
+        if t.agent:
+            return t.agent["path"], True
+        if not t.transcript and t.session:  # a restored tab that hasn't started yet: its last conversation
+            root = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects")
+            t.transcript = next(iter(glob.glob(os.path.join(glob.escape(root), "*", glob.escape(t.session) + ".jsonl"))), "")
+        return t.transcript, False
+
+    def type(self, tab_id, text=None, key=None, raw=False):
+        """Type a message and Enter, one key, or (raw) keys as they are, into a tab. Returns what went wrong, or None."""
+        t = self.win.tab_by_id(tab_id)
+        if not t:
+            return "That tab was closed."
+        if not t.spawned:
+            t.wake()
+            return "Starting this tab. Send it again in a moment."
+        if t.dead:
+            if key != "enter":
+                return "Claude stopped in this tab. Press Enter to start it again."
+            t.dead = False
+            t.spawn()
+            return None
+        if text is not None and t.perm:  # Enter would pick the dialog's first option: Yes
+            return "Claude is asking for permission. Tap Allow or Deny first, or pick an option with the keys."
+        t.perm = t.need = ""  # as when you type on the computer: an older Allow/Deny must not answer what comes next
+        t.set_attn("")
+        self.win.app.withdraw_notification(t.id)
+        if key or raw:
+            t.term.feed_child(KEYS[key] if key else text.encode())
+            return None
+        if t.kind == "claude":
+            # Claude turns bracketed paste on. Send the markers ourselves: a tab that hasn't been on screen since
+            # Claude started doesn't know that yet, and every newline would send part of the message.
+            t.term.feed_child(b"\x1b[200~" + text.replace("\x1b", "").encode() + b"\x1b[201~")
+        else:
+            t.term.paste_text(text)
+        GLib.timeout_add(150, self.enter, t)  # Enter right after the paste could become part of it
+        return None
+
+    def open(self, kind, folder, mode, text):
+        """A new tab from the phone: (its id, None) or (None, what went wrong). The computer keeps its tab on screen."""
+        path, text = os.path.expanduser(folder.strip() or "~"), text.strip()
+        if not os.path.isdir(path):
+            return None, f"There is no folder {folder.strip()} on your computer."
+        w, claude = self.win, kind == "claude"
+        t = w.add_tab(path, kind, select=not w.current, flags=["--permission-mode", mode] if claude and mode else [],
+                      args=["--"] * text.startswith("-") + [text] if claude and text else [])
+        if not claude and text:
+            t.pending = text.encode() + b"\n"  # typed once the shell runs
+        return t.id, None
+
+    @staticmethod
+    def enter(t):
+        if t.pid and not t.done:
+            t.term.feed_child(b"\r")
+        return False
+
+    def handler(self):
+        remote = self
+
+        class Handler(BaseHTTPRequestHandler):
+            timeout = 30  # a client that stops sending doesn't hold a thread forever
+
+            def log_message(self, *args):
+                pass  # no access log in the terminal Termwatch was started from
+
+            def reply(self, code, body, ctype="application/json", cookie=None):
+                body = body if isinstance(body, bytes) else json.dumps(body).encode()
+                packed = len(body) > 1024 and "gzip" in self.headers.get("Accept-Encoding", "")
+                if packed:  # a phone on mobile data
+                    body = gzip.compress(body, 5)
+                self.send_response(code)
+                if packed:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
+                for k, v in (("Content-Type", ctype), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"),
+                             ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"),
+                             ("Content-Security-Policy", CSP)):
+                    self.send_header(k, v)
+                if cookie:
+                    self.send_header("Set-Cookie", cookie)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                self.route(False)
+
+            def do_POST(self):
+                self.route(True)
+
+            def route(self, post):
+                try:
+                    self.dispatch(post)
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    self.reply(400, {"error": "Bad request."})
+                except RuntimeError:
+                    self.reply(500, {"error": "Termwatch did not answer. Try again."})
+                except OSError:
+                    pass  # the phone went away
+
+            def dispatch(self, post):
+                url = urllib.parse.urlsplit(self.path)
+                path, query = url.path, urllib.parse.parse_qs(url.query)
+                if not post:
+                    asset = {"/": (PWA_HTML.encode(), "text/html; charset=utf-8"),
+                             "/app.js": (PWA_JS.encode(), "text/javascript; charset=utf-8"),
+                             "/manifest.json": (PWA_MANIFEST, "application/manifest+json"),
+                             "/icon.png": (remote.icon, "image/png")}.get(path)
+                    if asset and asset[0]:
+                        return self.reply(200, *asset)
+                body = {}
+                if post:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if not 0 <= n <= 1 << 18:
+                        return self.reply(413, {"error": "That message is too long."})
+                    # JSON only: a form on another site can't send it, and a script there needs CORS, which we don't do.
+                    if self.headers.get_content_type() != "application/json":
+                        return self.reply(415, {"error": "Send JSON."})
+                    body = json.loads(self.rfile.read(n) or b"{}")
+                    if not isinstance(body, dict):
+                        raise ValueError(body)
+                if post and path == "/api/login":
+                    ok = remote.login(body.get("password"))
+                    if ok is None:
+                        return self.reply(429, {"error": "Too many wrong passwords. Try again in 15 minutes."})
+                    if not ok:
+                        return self.reply(401, {"error": "Wrong password."})
+                    return self.reply(200, {}, cookie=f"tw={remote.cfg['token']}; Path=/; Max-Age=7776000; "
+                                                      "HttpOnly; Secure; SameSite=Lax")
+                if not remote.signed_in(self.headers.get("Cookie")):
+                    return self.reply(401, {"error": "Sign in first."})
+                tab = str(body.get("tab", "") if post else query.get("tab", [""])[0])
+                if not post and path == "/api/state":
+                    return self.reply(200, on_main(remote.state))
+                if not post and path == "/api/term":
+                    t = on_main(remote.find, tab)
+                    if not t:
+                        return self.reply(404, {"error": "That tab was closed."})
+                    v, until = query.get("v", [""])[0], time.monotonic() + 20 * (query.get("wait") == ["1"])
+                    while str(t.vt.version) == v:  # the phone waits here until the screen changes
+                        if time.monotonic() > until:
+                            return self.reply(200, {"same": True})
+                        time.sleep(.05)
+                    lines, more, version = t.vt.snapshot(min(20000, max(1, int(query.get("lines", ["400"])[0]))))
+                    scheme = "light" if query.get("scheme") == ["light"] else "dark"
+                    return self.reply(200, {"lines": [css_runs(r, scheme) for r in lines], "more": more, "v": version,
+                                            "started": t.spawned or bool(t.agent)})
+                if not post and path == "/api/log":
+                    src = on_main(remote.log_source, tab)
+                    if not src:
+                        return self.reply(404, {"error": "That tab was closed."})
+                    size = int(query.get("size", ["-1"])[0])
+                    want = min(1 << 26, max(1 << 16, int(query.get("bytes", [str(1 << 18)])[0])))
+                    return self.reply(200, read_log(*src, size, want))
+                if not post and path == "/api/new":  # what the phone's New session form offers
+                    dirs = on_main(lambda: [t.dir for t in remote.win.tabs]) + [s["cwd"] for s in recent_sessions(40)]
+                    return self.reply(200, {"folders": list(dict.fromkeys(tilde(d) for d in dirs + ["~"])),
+                                            "modes": MODES})
+                if post and path == "/api/open":
+                    kind, mode = body.get("kind"), body.get("mode", "")
+                    if kind not in ("claude", "shell") or mode not in dict(MODES):
+                        raise ValueError(kind, mode)
+                    tid, err = on_main(remote.open, kind, str(body.get("dir") or ""), mode, str(body.get("text") or ""))
+                    return self.reply(409, {"error": err}) if err else self.reply(200, {"tab": tid})
+                if post and path == "/api/close":
+                    err = on_main(remote.close, tab)
+                    return self.reply(409, {"error": err}) if err else self.reply(200, {})
+                if post and path == "/api/permit":
+                    if body.get("answer") not in ("allow", "deny"):
+                        raise ValueError(body.get("answer"))
+                    if on_main(remote.win.answer, tab, str(body.get("token") or ""), body["answer"], False):
+                        return self.reply(200, {})
+                    return self.reply(409, {"error": "That question changed. Open the tab and answer it there."})
+                if post and path in ("/api/send", "/api/key"):
+                    text, key = (body.get("text"), None) if path == "/api/send" else (None, body.get("key"))
+                    raw = body.get("raw") is True  # typed straight into the terminal, a few keys at a time
+                    if not (isinstance(text, str) and (text if raw else text.strip()) or key in KEYS):
+                        raise ValueError(text or key)
+                    err = on_main(remote.type, tab, text, key, raw)
+                    return self.reply(409, {"error": err}) if err else self.reply(200, {})
+                self.reply(404, {"error": "Not found."})
+
+        return Handler
+
+
 class Tab:
     _ids = 0
 
@@ -432,6 +2222,11 @@ class Tab:
         self.ctx, self.size, self.cost, self.model = None, None, None, None
         self.parent, self.agents, self.agent, self.done, self.menu = parent, [], agent, False, None
         self.done_at, self.dead = 0.0, False
+        self.note = ""  # what the last notification said (question, permission, last message), for the phone
+        self.need = ""  # ask or done, for the phone, until Claude moves on or you answer; also on the tab you look at
+        self.transcript = ""  # the conversation's JSONL, from the hooks; the phone reads it
+        self.vt = Screen(40, 160) if agent else Screen()  # what the tab shows, for the phone, drawn or not
+        self.vt.cursor = not agent  # nothing is typed into an agent's view
 
         t = self.term = Vte.Terminal(hexpand=True, vexpand=True, scrollback_lines=20000,
                                      allow_hyperlink=True, audible_bell=False)
@@ -500,7 +2295,7 @@ class Tab:
             t.set_input_enabled(False)
             t.feed(b"\x1b[?25l")  # hide the cursor, nothing is typed here
             rbox.set_margin_start(20)
-            self.busy, self.tail_pos, self.hidden, self.prompted = True, 0, set(), False
+            self.busy, self.tail_pos, self.seen = True, 0, {"agent": True, "prompted": False, "hidden": set()}
             self.refresh()
             GLib.timeout_add(400, self.tail)
             return
@@ -557,25 +2352,47 @@ class Tab:
             argv = [claude, "--settings", HOOKS, *self.flags] + (["--resume", self.session] if self.session else self.args)
         else:
             if self.kind == "claude":
-                self.term.feed(b"\x1b[1mclaude was not found.\x1b[0m Install it, then open a new tab:\r\n"
-                               b"  curl -fsSL https://claude.ai/install.sh | bash\r\n\r\n")
+                self.out(b"\x1b[1mclaude was not found.\x1b[0m Install it, then open a new tab:\r\n"
+                         b"  curl -fsSL https://claude.ai/install.sh | bash\r\n\r\n")
             argv = [os.environ.get("SHELL") or "/bin/bash"]
         env = [f"{k}={v}" for k, v in os.environ.items()] + [
             f"TERMWATCH_TAB={self.id}", "TERM=xterm-256color", "COLORTERM=truecolor"]
         cwd = self.cwd if os.path.isdir(self.cwd) else GLib.get_home_dir()
         self.started = time.monotonic()
-        self.term.spawn_async(Vte.PtyFlags.DEFAULT, cwd, argv, env, GLib.SpawnFlags.DEFAULT,
-                              None, None, -1, None, self.on_spawned, None)
+        r, w = os.pipe()  # VTE takes w (closes it once the tab started); tee() writes the copy into it
+        self.term.spawn_with_fds_async(Vte.PtyFlags.DEFAULT, cwd, TEE + argv, env, [w], [3], GLib.SpawnFlags.DEFAULT,
+                                       None, None, -1, None, self.on_spawned, None)
+        threading.Thread(target=self.pump, args=(r,), daemon=True).start()
+
+    def pump(self, fd):
+        """Feed the copy of the tab's output to its Screen, in a thread of its own, until the tab's program ends."""
+        with open(fd, "rb", buffering=0) as f:
+            while data := f.read(65536):
+                if self.pending and re.sub(rb"\x1b\]termwatch;[^\x07]*\x07", b"", data):
+                    GLib.idle_add(self.send_pending)
+                try:
+                    self.vt.feed(data)
+                except Exception:  # noqa: BLE001  keep reading whatever happens: a full pipe would stop the tab
+                    pass
+
+    def send_pending(self):
+        """Type what waited for the tab to start, such as a new shell's command: once tee() passes keys through."""
+        if self.pending:
+            self.term.feed_child(self.pending)
+            self.pending = b""
+        return False
+
+    def out(self, data):
+        """Text from Termwatch itself, shown in the tab: on the phone too."""
+        self.term.feed(data)
+        self.vt.feed(data)
 
     def on_spawned(self, term, pid, error, *_):
         if error:
             self.dead = True  # Enter tries again
-            term.feed(f"\r\nCould not start: {error.message}\r\n".encode())
+            self.out(f"\r\nCould not start: {error.message}\r\n".encode())
         else:
             self.pid = pid
-            if self.pending:
-                term.feed_child(self.pending)
-                self.pending = b""
 
     def on_exit(self, term, status):
         self.pid = None  # reaped; never signal this pid again
@@ -593,7 +2410,7 @@ class Tab:
             msg = "This conversation can't be resumed. Press Enter to start a new one in this folder."
         else:
             msg = f"claude exited with code {os.waitstatus_to_exitcode(status)}. Press Enter to start it again."
-        term.feed(f"\r\n\x1b[1;33m{msg}\x1b[0m\r\n".encode())
+        self.out(f"\r\n\x1b[1;33m{msg}\x1b[0m\r\n".encode())
         self.win.save()
 
     def kill(self):
@@ -719,37 +2536,23 @@ class Tab:
         return not self.done
 
     def render(self, d):
-        c = (d.get("message") or {}).get("content")
-        s = lambda x: CTRL_RE.sub("", str(x or "")).strip()  # noqa: E731  tool output must not drive the terminal
         out = []
-        if d.get("type") == "user" and isinstance(c, str):
-            if self.prompted:
-                return  # later plain user messages are Claude's internal nudges to the agent
-            self.prompted = True
-            out.append(f"\x1b[2m▶ {s(c)[:600]}\x1b[0m")
-        elif d.get("type") in ("user", "assistant") and isinstance(c, list):
-            for b in c:
-                k = b.get("type")
-                if k == "text" and s(b.get("text")):
-                    out.append(s(b["text"]))
-                elif k == "tool_use" and b.get("name") == "SubagentHandback":
-                    # The agent's final report to Claude; show it as text, hide the tool's JSON reply.
-                    self.hidden.add(b.get("id"))
-                    out.append(f"\x1b[1;35m● Report\x1b[0m\n{s((b.get('input') or {}).get('message'))}")
-                elif k == "tool_use":
-                    out.append(f"\x1b[1;36m● {s(b.get('name'))}\x1b[0m {tool_summary(b.get('input'))}")
-                elif k == "tool_result" and b.get("tool_use_id") in self.hidden:
-                    pass
-                elif k == "tool_result":
-                    res = b.get("content")
-                    if isinstance(res, list):
-                        res = "\n".join(x.get("text", "") for x in res if isinstance(x, dict))
-                    lines = s(res).splitlines()
-                    body = "\n".join("  " + ln[:300] for ln in lines[:6])
-                    more = f"\n  … {len(lines) - 6} more lines" if len(lines) > 6 else ""
-                    out.append(f"\x1b[{'31' if b.get('is_error') else '2'}m{body}{more}\x1b[0m")
+        for kind, text, detail in transcript_items(d, self.seen):
+            if kind == "you":
+                out.append(f"\x1b[2m▶ {text[:600]}\x1b[0m")
+            elif kind == "report":
+                out.append(f"\x1b[1;35m● Report\x1b[0m\n{text}")
+            elif kind == "tool":
+                out.append(f"\x1b[1;36m● {text}\x1b[0m {detail}")
+            elif kind in ("out", "err"):
+                body = "\n".join("  " + ln for ln in text.splitlines())
+                out.append(f"\x1b[{'31' if kind == 'err' else '2'}m{body}\x1b[0m")
+            elif kind == "diff":
+                out.append("\n".join(f"  \x1b[{DIFF_SGR.get(ln[:1], '2')}m{ln}\x1b[0m" for ln in text.splitlines()))
+            else:
+                out.append(text)
         if out:
-            self.term.feed(("\n\n".join(out) + "\n\n").replace("\n", "\r\n").encode())
+            self.out(("\n\n".join(out) + "\n\n").replace("\n", "\r\n").encode())
 
     def finish(self):
         self.busy, self.done_at = False, time.monotonic()
@@ -760,7 +2563,7 @@ class Tab:
         if not self.done and not self.busy:  # not closed or resumed meanwhile
             self.tail(final=True)  # pick up the last lines, even without a trailing newline
             self.done = True
-            self.term.feed("\x1b[1;32m✓ Done\x1b[0m\r\n".encode())
+            self.out("\x1b[1;32m✓ Done\x1b[0m\r\n".encode())
             self.refresh()
         return False
 
@@ -825,6 +2628,8 @@ class Tab:
         self.term.set_colors(rgba(fg), rgba(bg), [rgba(c) for c in pal])
 
     def on_key(self, ctl, keyval, code, state):
+        root = self.parent or self
+        root.perm = root.need = ""  # you answer at the computer: the phone's Allow/Deny would answer what comes next
         if self.dead and keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
             self.dead = False
             self.spawn()
@@ -1023,6 +2828,10 @@ class Window(Adw.ApplicationWindow):
         self.connect("notify::is-active", self.on_active)
         Adw.StyleManager.get_default().connect("notify::dark", lambda *_: [t.recolor() for t in self.flat()])
         GLib.timeout_add_seconds(5, self.poll_git)
+        self.remote = Remote(self)
+        err = self.remote.restart()
+        if err:
+            self.toast(err)
 
     # --- start page ---
     def start_page(self):
@@ -1112,7 +2921,7 @@ class Window(Adw.ApplicationWindow):
         if self.split.get_collapsed():
             self.split.set_show_sidebar(False)
 
-    def close_tab(self, tab):
+    def close_tab(self, tab, ask=True):
         if tab.agent:
             self.remove_tab(tab)  # closes the view only, the agent keeps running
             return
@@ -1126,9 +2935,9 @@ class Window(Adw.ApplicationWindow):
                 toast = Adw.Toast(title=f"Closed {tab.label}", button_label="Reopen", use_markup=False)
                 toast.connect("button-clicked", lambda *_: self.add_tab(**again))
                 self.toasts.add_toast(toast)
-        if tab.busy:
+        if ask and tab.busy:
             self.confirm("Claude is still working in this tab", "Closing it interrupts what it is doing.", go)
-        elif tab.pinned:
+        elif ask and tab.pinned:
             self.confirm("Close pinned tab?", tab.label, go)
         else:
             go()
@@ -1399,8 +3208,10 @@ class Window(Adw.ApplicationWindow):
         if not tab:
             return
         ev = m.get("event")
+        if m.get("transcript"):
+            tab.transcript = m["transcript"]
         if ev not in ("Status", "Notification", "SubagentStart", "SubagentStop"):
-            tab.perm = ""  # the conversation moved on: an older Allow/Deny must not answer what comes next
+            tab.perm = tab.need = ""  # the conversation moved on: an older Allow/Deny must not answer what comes next
         if ev == "SessionStart":
             # Session folder (a new one for worktrees) and a resumed conversation.
             cwd = m.get("cwd")
@@ -1452,7 +3263,8 @@ class Window(Adw.ApplicationWindow):
             else:
                 self.alert(tab, "Stopped: " + (text[:240] or "an error"))
         elif ev == "PreToolUse":
-            self.alert(tab, "Question: " + (m.get("text") or "Claude has a question."))
+            opts = "".join(f"\n{i}. {o}" for i, o in enumerate(m.get("options") or [], 1))
+            self.alert(tab, "Question: " + (m.get("text") or "Claude has a question.") + opts)
         elif ev == "PermissionRequest":
             tab.perm_at, inp = time.monotonic(), m.get("input") or {}
             what = " ".join(x for x in (m.get("tool"), tool_summary(inp)) if x)
@@ -1478,6 +3290,7 @@ class Window(Adw.ApplicationWindow):
             self.alert(tab, m.get("text") or "Claude needs your attention.")
 
     def alert(self, tab, text, level="ask", permit=False):
+        tab.note, tab.need = text, level  # the phone shows it even for the tab on screen: you may have walked away
         cur = self.current
         if self.is_active() and cur and tab in (cur, cur.parent):
             return
@@ -1497,22 +3310,29 @@ class Window(Adw.ApplicationWindow):
         self.app.send_notification(tab.id, n)  # the same id replaces this tab's previous notification
 
     def permit(self, tab_id, token, answer):
-        """Allow/Deny from a notification: answer the permission dialog in that tab, if it is still that one."""
+        """Allow/Deny from a notification. An older notification, or a dialog that changed, shows the tab instead."""
+        if not self.answer(tab_id, token, answer) and self.tab_by_id(tab_id):
+            self.focus_tab(tab_id)
+
+    def answer(self, tab_id, token, answer, look=True):
+        """Answer the permission dialog in that tab if it is still the one the token was issued for.
+        look: also check the dialog on screen. The phone can't: a tab that isn't shown, like every tab while the
+        screen is off, isn't redrawn. The token alone still means nothing happened in the conversation since."""
         tab = self.tab_by_id(tab_id)
         if not tab or not token or tab.perm != token:
-            if tab:
-                self.focus_tab(tab_id)  # an older notification: show the tab instead of answering
-            return
+            return False
         tab.perm = ""
-        screen = tab.term.get_text_format(Vte.Format.TEXT)
+        screen = tab.term.get_text_format(Vte.Format.TEXT) if look else ""
         # "1. Yes" first: digits pick options. (When No comes first, digits are off: answer in the terminal.)
         # And the dialog must show what the notification asked about.
-        if "Esc to cancel" in screen and re.search(r"\b1\. Yes", screen) and tab.perm_key in "".join(screen.split()):
+        if not look or "Esc to cancel" in screen and re.search(r"\b1\. Yes", screen) \
+                and tab.perm_key in "".join(screen.split()):
             tab.term.feed_child(b"1" if answer == "allow" else b"\x1b")
+            tab.need = ""
             tab.set_attn("")
             self.app.withdraw_notification(tab.id)
-        elif tab:
-            self.focus_tab(tab_id)  # the dialog changed or needs the keyboard: show the tab
+            return True
+        return False
 
     def update_stats(self):
         """The top bar: the model of the tab you look at, your plan's limits, what the open tabs cost."""
@@ -1887,9 +3707,42 @@ class App(Adw.Application):
         look.add(split)
         notif = Adw.PreferencesGroup(title="Notifications")
         notif.add(sound)
+
+        remote = w.remote
+        web = Adw.PreferencesGroup(title="Phone access", description=(
+            "Follow and answer your tabs from your phone. Termwatch serves the page on this computer only; "
+            "reach it over HTTPS through your own server, as the README explains."))
+        pw = Adw.PasswordEntryRow(title="New password" if remote.cfg.get("hash") else "Password, at least 12 characters",
+                                  show_apply_button=True)
+        on = Adw.SwitchRow(title="Web access", subtitle="Whoever knows the password can type into your tabs",
+                           active=remote.cfg.get("on") is True, sensitive=bool(remote.cfg.get("hash")))
+        port = Adw.SpinRow.new_with_range(1024, 65535, 1)
+        port.set_title("Port")
+        port.set_subtitle("On 127.0.0.1, where your SSH tunnel ends")
+        port.set_value(remote.port)
+
+        def say(text):
+            if text:
+                d.add_toast(Adw.Toast(title=text, use_markup=False))
+
+        def set_password(row):
+            if len(row.get_text()) < 12:
+                say("Use at least 12 characters.")
+                return
+            err = remote.set_password(row.get_text())
+            row.set_text("")
+            row.set_title("New password")
+            on.set_sensitive(True)
+            say(err or "Password saved. Sign in again on your phone.")
+        pw.connect("apply", set_password)
+        on.connect("notify::active", lambda r, _: say(remote.set(on=r.get_active())))
+        port.connect("notify::value", lambda r, _: say(remote.set(port=int(r.get_value()))))
+        for r in (on, pw, port):
+            web.add(r)
         page = Adw.PreferencesPage()
         page.add(look)
         page.add(notif)
+        page.add(web)
         d = Adw.PreferencesDialog(title="Preferences")
         d.add(page)
         d.present(w)

@@ -20,6 +20,8 @@ Everything lives in the single file `termwatch`:
 - `Tab` is one terminal (a Claude session, a plain shell or a read-only agent pane) plus its sidebar row.
 - `Window` holds the sidebar, the grid, the start screen, notifications and `state.json`.
 - `App` wires up actions, shortcuts and preferences.
+- `Remote` serves the phone page (`PWA_HTML`, `PWA_JS`) on 127.0.0.1. Its threads reach widgets only through `on_main()`.
+- Every tab runs through `tee()` (`termwatch --tee`), which copies its output to fd 3. `Tab.pump` feeds that copy to the tab's `Screen`, a small terminal emulator, in a thread of its own. It must keep reading whatever happens: a full pipe would stop the tab. Text Termwatch prints into a tab goes through `Tab.out()`, so the phone sees it too.
 
 Keep it that way: one file, the standard library and the GNOME stack, no new dependencies.
 
