@@ -301,6 +301,7 @@ def check():
     code, _, page = http("/")
     assert code == 200 and b'rel="manifest"' in page and http("/icon.png")[0] == 200
     assert http("/favicon.png")[2][:8] == b"\x89PNG\r\n\x1a\n"
+    assert b'href="/icon.png?v=2"' in page and http("/icon.png?v=2")[2] == http("/icon.png")[2]
     code, headers, packed = http("/app.js", extra={"Accept-Encoding": "gzip, br"})  # smaller on mobile data
     assert headers["Content-Encoding"] == "gzip" and b"follow(" in gzip.decompress(packed)
     assert http("/api/state")[0] == 401 and http("/api/login", {"password": "wrong"})[0] == 401

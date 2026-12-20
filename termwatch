@@ -1040,7 +1040,7 @@ FULL = 85  # % of the context window: the phone tells you, and offers to compact
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # what a repo without commits is compared with
 PWA_MANIFEST = json.dumps({"name": "Termwatch", "short_name": "Termwatch", "start_url": "/", "scope": "/",
                            "display": "standalone", "background_color": "#191918", "theme_color": "#191918",
-                           "icons": [{"src": "/icon.png", "sizes": "180x180", "type": "image/png"}]}).encode()
+                           "icons": [{"src": "/icon.png?v=2", "sizes": "180x180", "type": "image/png"}]}).encode()
 # The phone app's icon, light, after iOS 27's layered glass icons: a terminal pane with an orange light behind it.
 PWA_ICON = """<svg xmlns="http://www.w3.org/2000/svg" width="180" height="180" viewBox="0 0 180 180">
   <defs>
@@ -1090,7 +1090,8 @@ PWA_HTML = """<!DOCTYPE html>
 <meta name="theme-color" content="#F2F2F7" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
 <link rel="manifest" href="/manifest.json">
-<link rel="apple-touch-icon" href="/icon.png">
+<!-- ?v=: iOS keeps a home screen icon it fetched once; a new one needs a new address -->
+<link rel="apple-touch-icon" href="/icon.png?v=2">
 <link rel="icon" type="image/png" href="/favicon.png">
 <title>Termwatch</title>
 <style>
