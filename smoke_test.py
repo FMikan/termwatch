@@ -340,6 +340,9 @@ def check():
     runs = next(line for line in json.loads(http(f"/api/term?tab={hidden.id}", cookie=me)[2])["lines"]
                 if "hidden-42" in "".join(r[0] for r in line) and len(line) > 1)
     assert runs[1][:2] == ["green", cv.PALETTES["dark"][2][2]], runs  # its colors too
+    runs = next(line for line in json.loads(http(f"/api/term?tab={hidden.id}&scheme=light-blue", cookie=me)[2])["lines"]
+                if "hidden-42" in "".join(r[0] for r in line) and len(line) > 1)
+    assert runs[1][1] == cv.PALETTES["light-blue"][2][2]  # in the phone's theme
     assert http("/api/close", {"tab": hidden.id}, me)[0] == 200 and hidden not in w.tabs
     # A new session from the phone: in a folder you pick, next to the tab the computer shows.
     form = json.loads(http("/api/new", cookie=me)[2])

@@ -1134,6 +1134,13 @@ PWA_HTML = """<!DOCTYPE html>
 }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
+:root[data-theme="light-blue"] { color-scheme: light;
+  --bg: #E8F1FB; --cell: #F8FBFF; --press: #CFE0F3; --fill: rgba(40, 110, 200, .1); --sep: rgba(30, 70, 120, .16);
+  --label: #0F2038; --label2: rgba(25, 50, 85, .62); --label3: rgba(25, 50, 85, .32); --glass: rgba(248, 251, 255, .74); }
+:root[data-theme="dark-blue"] { color-scheme: dark;
+  --bg: #0B1526; --cell: #14233A; --press: #22385A; --fill: rgba(120, 165, 230, .18); --sep: rgba(120, 155, 210, .28);
+  --label: #EAF1FB; --label2: rgba(220, 232, 250, .62); --label3: rgba(220, 232, 250, .3); --seg-on: #2D4C78;
+  --glass: rgba(22, 38, 62, .8); }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body { margin: 0; background: var(--bg); color: var(--label); font: 17px/1.3 var(--ui); -webkit-text-size-adjust: 100%; }
 html { overflow: hidden; }
@@ -1499,13 +1506,12 @@ input[type="checkbox"] { margin: 0; accent-color: var(--green); }  /* iOS draws 
     <h1 class="large">Settings</h1>
     <h2 class="section">Appearance</h2>
     <div class="group">
-      <div class="row">
-        <div id="theme" class="seg grow" role="radiogroup" aria-label="Appearance">
-          <label><input type="radio" name="theme" value="auto" checked>Automatic</label>
-          <label><input type="radio" name="theme" value="light">Light</label>
-          <label><input type="radio" name="theme" value="dark">Dark</label>
-        </div>
-      </div>
+      <label class="row"><span class="grow">Theme</span><span class="popup"><span class="value"></span>
+        <svg width="10" height="16" viewBox="0 0 10 16" aria-hidden="true"><path d="M2 6l3-3 3 3M2 10l3 3 3-3" fill="none"
+          stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span><select id="theme">
+          <option value="auto">Automatic</option><option value="light">Light</option>
+          <option value="light-blue">Light Blue</option><option value="dark">Dark</option>
+          <option value="dark-blue">Dark Blue</option></select></label>
     </div>
     <p class="footnote">Automatic follows your iPhone. Saved on this phone only.</p>
     <h2 class="section">Notifications</h2>
@@ -1630,18 +1636,22 @@ const openFiles = new Set();  // files whose diff you opened
 let swiped = null, closing = false;  // the row whose actions are out; a touch that only puts them away
 let challenge = "";  // what Face ID signs next
 
-// Appearance: Automatic follows the iPhone; Light or Dark is kept on this phone.
+// Appearance: Automatic follows the iPhone; a theme you pick is kept on this phone.
 function setTheme(pick) {
   const root = document.documentElement, [light, dark] = document.querySelectorAll('meta[name="theme-color"]');
-  if (pick === "light" || pick === "dark") root.dataset.theme = pick;
+  const pickBox = $("theme");
+  if (["light", "light-blue", "dark", "dark-blue"].includes(pick)) root.dataset.theme = pick;
   else delete root.dataset.theme;
-  light.content = pick === "dark" ? "#000000" : "#F2F2F7";
-  dark.content = pick === "light" ? "#F2F2F7" : "#000000";
+  const bg = getComputedStyle(document.body).backgroundColor;  // the page's own, for what iOS draws around it
+  light.content = root.dataset.theme ? bg : "#F2F2F7";
+  dark.content = root.dataset.theme ? bg : "#000000";
+  pickBox.value = root.dataset.theme || "auto";
+  pickBox.parentElement.querySelector(".value").textContent = pickBox.selectedOptions[0].textContent;
 }
+// The terminal's colors on your computer's palette for this theme.
 const theme = () => document.documentElement.dataset.theme
   || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
 setTheme(localStorage.getItem("theme"));
-document.querySelector(`#theme [value="${document.documentElement.dataset.theme || "auto"}"]`).checked = true;
 $("theme").onchange = (e) => {
   localStorage.setItem("theme", e.target.value);
   setTheme(e.target.value);
@@ -3520,7 +3530,8 @@ class Remote:
                             return self.reply(200, {"same": True})
                         time.sleep(.05)
                     lines, more, version = t.vt.snapshot(min(20000, max(1, int(query.get("lines", ["400"])[0]))))
-                    scheme = "light" if query.get("scheme") == ["light"] else "dark"
+                    scheme = query.get("scheme", [""])[0]
+                    scheme = scheme if scheme in PALETTES else "dark"
                     return self.reply(200, {"lines": [css_runs(r, scheme) for r in lines], "more": more, "v": version,
                                             "started": t.spawned or bool(t.agent)})
                 if not post and path == "/api/log":
