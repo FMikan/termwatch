@@ -1041,6 +1041,44 @@ EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # what a repo without c
 PWA_MANIFEST = json.dumps({"name": "Termwatch", "short_name": "Termwatch", "start_url": "/", "scope": "/",
                            "display": "standalone", "background_color": "#191918", "theme_color": "#191918",
                            "icons": [{"src": "/icon.png", "sizes": "180x180", "type": "image/png"}]}).encode()
+# The phone app's icon, light, after iOS 27's layered glass icons: a terminal pane with an orange light behind it.
+PWA_ICON = """<svg xmlns="http://www.w3.org/2000/svg" width="180" height="180" viewBox="0 0 180 180">
+  <defs>
+    <clipPath id="shape"><rect width="180" height="180" rx="CORNER"/></clipPath>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#E2E6EE"/>
+    </linearGradient>
+    <radialGradient id="glow" cx=".35" cy=".3" r=".8">
+      <stop offset="0" stop-color="#FFC170"/><stop offset=".55" stop-color="#FF8A1F"/><stop offset="1" stop-color="#FF5E00"/>
+    </radialGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/><stop offset=".6" stop-color="#FFFFFF" stop-opacity=".3"/>
+      <stop offset="1" stop-color="#8A93A6" stop-opacity=".35"/>
+    </linearGradient>
+    <linearGradient id="ink" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2C2C2E"/><stop offset="1" stop-color="#0B0B0C"/>
+    </linearGradient>
+    <clipPath id="pane"><rect x="20" y="44" width="140" height="106" rx="32"/></clipPath>
+    <filter id="frost" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="10"/></filter>
+    <filter id="lift" x="-30%" y="-30%" width="160%" height="170%">
+      <feDropShadow dx="0" dy="9" stdDeviation="10" flood-color="#28324A" flood-opacity=".22"/>
+    </filter>
+  </defs>
+  <g clip-path="url(#shape)">
+  <rect width="180" height="180" fill="url(#bg)"/>
+  <circle cx="134" cy="46" r="34" fill="url(#glow)"/>
+  <rect x="20" y="44" width="140" height="106" rx="32" fill="#FFFFFF" filter="url(#lift)"/>
+  <g clip-path="url(#pane)">
+    <rect x="20" y="44" width="140" height="106" fill="#F4F6F9"/>
+    <circle cx="134" cy="46" r="34" fill="url(#glow)" filter="url(#frost)" opacity=".9"/>
+    <rect x="20" y="44" width="140" height="106" fill="#FFFFFF" fill-opacity=".5"/>
+  </g>
+  <rect x="20.75" y="44.75" width="138.5" height="104.5" rx="31.25" fill="none" stroke="url(#edge)" stroke-width="1.5"/>
+  <path d="M48 77 L70 97 L48 117" fill="none" stroke="url(#ink)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="82" y="108" width="42" height="14" rx="7" fill="url(#ink)"/>
+  </g>
+</svg>
+"""
 PWA_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1053,6 +1091,7 @@ PWA_HTML = """<!DOCTYPE html>
 <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
 <link rel="manifest" href="/manifest.json">
 <link rel="apple-touch-icon" href="/icon.png">
+<link rel="icon" type="image/png" href="/favicon.png">
 <title>Termwatch</title>
 <style>
 /* The look of iOS 27 (Apple's iOS and iPadOS 27 UI kit): system colors, inset grouped lists, Liquid Glass controls.
@@ -1162,7 +1201,8 @@ input[type="checkbox"] { margin: 0; accent-color: var(--green); }  /* iOS draws 
 #login form { display: flex; flex-direction: column; gap: var(--s4); width: 100%; max-width: 400px; margin: 0 auto;
   text-align: center; }
 #login form > .group { margin: var(--s2) 0 0; }
-.appicon { width: 76px; height: 76px; margin: 0 auto var(--s2); border-radius: 17px; }
+.appicon { width: 76px; height: 76px; margin: 0 auto var(--s2); border-radius: 17px;
+  box-shadow: 0 0 0 .5px var(--sep), 0 4px 12px rgba(0, 0, 0, .06); }
 #login h1 { font-size: 28px; line-height: 34px; font-weight: 700; }
 #login .group input { width: 100%; min-height: 52px; padding: 0 var(--s4); background: none; border: 0; font-size: 17px; }
 #login-error { min-height: 20px; color: var(--red); font-size: 15px; }
@@ -2740,21 +2780,17 @@ def scrypt(password, salt):
     return hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=2 ** 14, r=8, p=1).hex()
 
 
-def app_icon():
-    """The app icon as a 180 px PNG on its own dark background: what iOS puts on the home screen."""
-    dirs = [os.path.join(os.path.dirname(os.path.realpath(__file__)), "data")]  # run from source
-    dirs += [os.path.join(d, "icons", "hicolor", "scalable", "apps") for d in (GLib.get_user_data_dir(),
-                                                                                *GLib.get_system_data_dirs())]
-    for d in dirs:
-        try:
-            icon = GdkPixbuf.Pixbuf.new_from_file_at_size(os.path.join(d, APP_ID + ".svg"), 180, 180)
-        except GLib.Error:
-            continue
-        png = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, 180, 180)
-        png.fill(0x1C1B19FF)  # the icon's own background, so its transparent corners don't turn black
-        icon.composite(png, 0, 0, 180, 180, 0, 0, 1, 1, GdkPixbuf.InterpType.BILINEAR, 255)
-        return png.save_to_bufferv("png", [], [])[1]
-    return None
+def app_icon(size, corner):
+    """The phone app's icon as a PNG: square with corner=0 for the home screen (iOS rounds it), rounded for the
+    favicon."""
+    loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+    loader.set_size(size, size)
+    try:
+        loader.write(PWA_ICON.replace("CORNER", str(corner)).encode())
+        loader.close()
+    except GLib.Error:  # no SVG loader (librsvg) installed
+        return None
+    return loader.get_pixbuf().save_to_bufferv("png", [], [])[1]
 
 
 # --- notifications on the phone: web push (RFC 8030), encrypted for the phone (RFC 8291), signed by us (RFC 8292) ---
@@ -2925,7 +2961,7 @@ class Remote:
         except (OSError, ValueError):
             cfg = {}
         self.cfg = cfg if isinstance(cfg, dict) else {}
-        self.icon = app_icon()
+        self.icon, self.favicon = app_icon(180, 0), app_icon(64, 40)
         GLib.timeout_add_seconds(30, self.release)
 
     @property
@@ -3339,7 +3375,8 @@ class Remote:
                              "/app.js": (PWA_JS.encode(), "text/javascript; charset=utf-8"),
                              "/sw.js": (PWA_SW.encode(), "text/javascript; charset=utf-8"),
                              "/manifest.json": (PWA_MANIFEST, "application/manifest+json"),
-                             "/icon.png": (remote.icon, "image/png")}.get(path)
+                             "/icon.png": (remote.icon, "image/png"),
+                             "/favicon.png": (remote.favicon, "image/png")}.get(path)
                     if asset and asset[0]:
                         return self.reply(200, *asset)
                 body, signed = {}, remote.signed_in(self.headers.get("Cookie"))
