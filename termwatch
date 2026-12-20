@@ -1233,6 +1233,7 @@ input[type="checkbox"] { margin: 0; accent-color: var(--green); }  /* iOS draws 
 #ask { margin: 0 var(--s4) var(--s2); padding: var(--s3) var(--s4); border-radius: 22px;
   background: color-mix(in srgb, var(--orange) 14%, var(--cell)); }
 #ask p { font-size: 15px; line-height: 20px; white-space: pre-line; }
+.resume { min-height: 64px; padding-block: 10px; }
 #ask .perm { padding: var(--s3) 0 0; }
 #scroll { flex: 1; overflow-y: auto; padding: var(--s3) var(--s4); }
 #earlier { display: block; min-height: 36px; margin: 0 auto var(--s3); background: none; color: var(--blue); font-size: 15px; }
@@ -1420,6 +1421,10 @@ input[type="checkbox"] { margin: 0; accent-color: var(--green); }  /* iOS draws 
     <h2 id="new-text-label" class="section">First message (optional)</h2>
     <div class="group"><textarea id="new-text" rows="4" aria-labelledby="new-text-label"></textarea></div>
     <div class="toolbar"><button id="new-start" class="prominent big grow">Start</button></div>
+    <div id="resume-box" hidden>
+      <h2 class="section">Resume a conversation</h2>
+      <div id="resume" class="group"></div>
+    </div>
   </form>
 </main>
 <main id="settings" hidden>
@@ -2092,6 +2097,32 @@ async function openNew(push = true) {
   if (r.folders.includes(keep[0])) dir.value = keep[0];
   mode.value = keep[1];
   newForm();
+  $("resume").replaceChildren(...r.sessions.map((s) => {
+    const b = el("button", "row resume"), text = el("span", "text grow");
+    b.type = "button";
+    text.append(el("span", "name", s.title), where([folder(s.dir), s.ago]));
+    b.append(text, el("span", "chev"));
+    b.onclick = async () => {
+      b.disabled = true;
+      try {
+        await opened((await api("/api/resume", {session: s.id})).tab);
+      } catch (err) {
+        if (err.message) banner(err.message, 6);
+      } finally {
+        b.disabled = false;
+      }
+    };
+    return b;
+  }));
+  $("resume-box").hidden = !r.sessions.length;
+}
+
+async function opened(id) {  // a tab the phone just opened: its row in the list first, then its page
+  state = await api("/api/state");
+  stateKey = JSON.stringify(state);
+  renderList(state);
+  history.replaceState({tab: id}, "");
+  openTab(id, false);
 }
 
 const kind = () => document.querySelector("#new-kind :checked").value;
@@ -2116,12 +2147,8 @@ $("new-form").onsubmit = async (e) => {
   try {
     const r = await api("/api/open", {kind: kind(), dir: $("new-dir").value || $("new-path").value,
                                       mode: $("new-mode").value, text: $("new-text").value});
-    state = await api("/api/state");  // the new tab, before its page opens
-    stateKey = JSON.stringify(state);
-    renderList(state);
     $("new-text").value = "";
-    history.replaceState({tab: r.tab}, "");
-    openTab(r.tab, false);
+    await opened(r.tab);
   } catch (err) {
     if (err.message) banner(err.message, 6);
   } finally {
@@ -3226,6 +3253,12 @@ class Remote:
             t.pending = text.encode() + b"\n"  # typed once the shell runs
         return t.id, None
 
+    def resume(self, s):
+        """A recent conversation, from the phone: the tab it is open in, or a new tab that resumes it."""
+        w = self.win
+        t = next((t for t in w.tabs if t.session == s["id"]), None)
+        return (t or w.add_tab(s["cwd"], session=s["id"], select=not w.current)).id
+
     @staticmethod
     def enter(t):
         if t.pid and not t.done:
@@ -3416,9 +3449,18 @@ class Remote:
                     want = min(1 << 26, max(1 << 16, int(query.get("bytes", [str(1 << 18)])[0])))
                     return self.reply(200, read_log(*src, size, want))
                 if not post and path == "/api/new":  # what the phone's New session form offers
-                    dirs = on_main(lambda: [t.dir for t in remote.win.tabs]) + [s["cwd"] for s in recent_sessions(40)]
+                    recent, (dirs, open_ids) = recent_sessions(40), on_main(
+                        lambda: ([t.dir for t in remote.win.tabs], {t.session for t in remote.win.tabs}))
+                    dirs += [s["cwd"] for s in recent]
+                    sessions = [{"id": s["id"], "title": s["title"], "dir": tilde(s["cwd"]), "ago": ago(s["mtime"])}
+                                for s in recent if s["id"] not in open_ids][:12]
                     return self.reply(200, {"folders": list(dict.fromkeys(tilde(d) for d in dirs + ["~"])),
-                                            "modes": MODES})
+                                            "modes": MODES, "sessions": sessions})
+                if post and path == "/api/resume":  # only a conversation from the list: its folder comes from here
+                    s = next((s for s in recent_sessions(40) if s["id"] == body.get("session")), None)
+                    if not s:
+                        return self.reply(409, {"error": "That conversation is no longer on your computer."})
+                    return self.reply(200, {"tab": on_main(remote.resume, s)})
                 if post and path == "/api/open":
                     kind, mode = body.get("kind"), body.get("mode", "")
                     if kind not in ("claude", "shell") or mode not in dict(MODES):

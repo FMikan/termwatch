@@ -345,6 +345,20 @@ def check():
     assert http("/api/open", {"kind": "claude", "dir": tdir, "mode": "yolo"}, me)[0] == 400
     assert http("/api/open", {"kind": "shell", "dir": "~/no/such/folder"}, me)[0] == 409 and len(w.tabs) == n + 1
     w.close_tab(new)
+    # A recent conversation, resumed from the phone: in a new tab, then in the tab it is open in.
+    os.makedirs(os.path.join(cfg, "projects", "p"), exist_ok=True)
+    with open(os.path.join(cfg, "projects", "p", "old-talk.jsonl"), "w") as f:
+        f.write(json.dumps({"cwd": tdir, "aiTitle": "Fix the login page"}) + "\n")
+    form = json.loads(http("/api/new", cookie=me)[2])
+    assert {"id": "old-talk", "title": "Fix the login page", "dir": cv.tilde(tdir), "ago": "just now"} in form["sessions"]
+    assert http("/api/resume", {"session": "made-up"}, me)[0] == 409 and len(w.tabs) == n
+    code, _, out = http("/api/resume", {"session": "old-talk"}, me)
+    old = w.tabs[-1]
+    assert code == 200 and json.loads(out)["tab"] == old.id and old.session == "old-talk" and w.current is shown
+    old.session = "old-talk"  # the claude this test runs can't resume it, and forgets it
+    assert json.loads(http("/api/resume", {"session": "old-talk"}, me)[2])["tab"] == old.id and len(w.tabs) == n + 1
+    assert "old-talk" not in [x["id"] for x in json.loads(http("/api/new", cookie=me)[2])["sessions"]]
+    w.close_tab(old)
     tp = os.path.join(tdir, "conv.jsonl")  # what the phone shows of a Claude tab: its transcript
     with open(tp, "w") as f:
         for d in ({"type": "user", "message": {"content": "fix the login"}},
