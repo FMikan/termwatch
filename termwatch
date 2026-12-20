@@ -2055,7 +2055,7 @@ async function openNew(push = true) {
     if (e.message) banner(e.message, 6);
     return;
   }
-  const dir = $("new-dir"), mode = $("new-mode"), keep = [dir.value, mode.value || "auto"];
+  const dir = $("new-dir"), mode = $("new-mode"), keep = [dir.value, mode.options.length ? mode.value : "auto"];
   const option = (value, label) => Object.assign(el("option", "", label), {value});
   dir.replaceChildren(...r.folders.map((f) => option(f, f)), option("", "Other folder…"));
   mode.replaceChildren(...r.modes.map(([value, label]) => option(value, label)));
@@ -3460,6 +3460,7 @@ class Tab:
         focus = Gtk.EventControllerFocus()
         focus.connect("enter", lambda *_: win.current is not self and win.select(self))
         t.add_controller(focus)
+        t.connect("commit", self.on_commit)
         drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
         drop.connect("drop", self.on_drop)
         t.add_controller(drop)
@@ -3841,9 +3842,13 @@ class Tab:
         fg, bg, pal = PALETTES["dark" if Adw.StyleManager.get_default().get_dark() else "light"]
         self.term.set_colors(rgba(fg), rgba(bg), [rgba(c) for c in pal])
 
-    def on_key(self, ctl, keyval, code, state):
+    def on_commit(self, *_):
+        """Keys or a paste reached the tab's program (not Shift alone, not a shortcut): you answer at the computer,
+        so the phone's Allow/Deny would answer what comes next."""
         root = self.parent or self
-        root.perm = root.need = ""  # you answer at the computer: the phone's Allow/Deny would answer what comes next
+        root.perm = root.need = ""
+
+    def on_key(self, ctl, keyval, code, state):
         if self.dead and keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
             self.dead = False
             self.spawn()
@@ -4532,17 +4537,17 @@ class Window(Adw.ApplicationWindow):
 
     def answer(self, tab_id, token, answer, look=True):
         """Answer the permission dialog in that tab if it is still the one the token was issued for.
-        look: also check the dialog on screen. The phone can't: a tab that isn't shown, like every tab while the
-        screen is off, isn't redrawn. The token alone still means nothing happened in the conversation since."""
+        look: check the dialog on the screen VTE draws. The phone checks Termwatch's own copy of it (tab.vt): VTE
+        doesn't redraw a tab that isn't shown, like every tab while the screen is off."""
         tab = self.tab_by_id(tab_id)
         if not tab or not token or tab.perm != token:
             return False
         tab.perm = ""
-        screen = tab.term.get_text_format(Vte.Format.TEXT) if look else ""
+        screen = tab.term.get_text_format(Vte.Format.TEXT) if look else \
+            "\n".join("".join(text for text, _ in line) for line in tab.vt.snapshot(60)[0])
         # "1. Yes" first: digits pick options. (When No comes first, digits are off: answer in the terminal.)
         # And the dialog must show what the notification asked about.
-        if not look or "Esc to cancel" in screen and re.search(r"\b1\. Yes", screen) \
-                and tab.perm_key in "".join(screen.split()):
+        if "Esc to cancel" in screen and re.search(r"\b1\. Yes", screen) and tab.perm_key in "".join(screen.split()):
             tab.term.feed_child(b"1" if answer == "allow" else b"\x1b")
             tab.need = ""
             tab.set_attn("")

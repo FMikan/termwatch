@@ -373,11 +373,17 @@ def check():
     # Allow from the phone needs only the token: a tab that isn't shown (or a blanked screen) isn't redrawn.
     w.on_hook({"tab": c.id, "event": "PermissionRequest", "tool": "Bash", "input": {"command": "rm -rf build"}})
     assert http("/api/permit", {"tab": c.id, "token": "old", "answer": "allow"}, me)[0] == 409
+    assert http("/api/permit", {"tab": c.id, "token": c.perm, "answer": "allow"}, me)[0] == 409  # not on screen yet
+    w.on_hook({"tab": c.id, "event": "PermissionRequest", "tool": "Bash", "input": {"command": "rm -rf build"}})
+    c.out("Bash command\r\n  rm -rf build\r\nDo you want to proceed?\r\n❯ 1. Yes\r\n  2. No\r\n"
+          "Esc to cancel · Tab to amend\r\n".encode())  # what the phone checks: Termwatch's own copy of the screen
     assert http("/api/permit", {"tab": c.id, "token": c.perm, "answer": "allow"}, me)[0] == 200 and not c.perm
     a.perm = "pending"  # a message's Enter would pick the dialog's first option, Yes
     assert http("/api/send", {"tab": a.id, "text": "hi"}, me)[0] == 409 and a.perm
     assert http("/api/send", {"tab": a.id, "text": "1", "raw": True}, me)[0] == 409 and a.perm
-    a.on_key(None, cv.Gdk.KEY_a, 0, 0)  # answered at the computer: the phone's buttons go
+    a.on_key(None, cv.Gdk.KEY_Shift_L, 0, 0)  # Shift alone (or a shortcut) reaches nothing: no answer
+    assert a.perm == "pending"
+    a.term.emit("commit", "a", 1)  # a key reached the tab: answered at the computer, the phone's buttons go
     assert not a.perm and not a.need
 
     # A tab's menu on the phone: Rename, Mute. A picture for Claude. The settings that live on the computer.
@@ -507,7 +513,7 @@ def check():
             assert wait(lambda: len(sent) == 3) and not w.remote.held and opened(sent[-1])["body"] == "Question: Which one?"
             here[0] = True
             w.alert(a, "Allow Bash: ls?")
-            a.on_key(None, cv.Gdk.KEY_a, 0, 0)  # answered at the computer
+            a.term.emit("commit", "a", 1)  # answered at the computer
             here[0] = False
             w.remote.release()
             time.sleep(.3)
