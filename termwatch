@@ -4039,7 +4039,9 @@ class Tab:
 
     def recolor(self):
         fg, bg, pal = palette(self.win.theme)
-        self.term.set_colors(rgba(fg), rgba(bg), [rgba(c) for c in pal])
+        for t in (self.term, self.changes and self.changes.term):  # its Changes window too, if open
+            if t:
+                t.set_colors(rgba(fg), rgba(bg), [rgba(c) for c in pal])
 
     def on_commit(self, *_):
         """Keys or a paste reached the tab's program (not Shift alone, not a shortcut): you answer at the computer,
