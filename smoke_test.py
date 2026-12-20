@@ -224,6 +224,8 @@ def check():
     assert w.shown == 4 and not a.agents[0].in_grid, w.shown
     w.cycle(1)
     assert w.current is not None and not w.current.agent  # cycling skips agent panes
+    w.grid_btn.grab_focus()  # as a click on it does: the keyboard goes back to the terminal
+    assert wait(lambda: w.get_focus() is w.current.term), w.get_focus()
     w.switcher()
     assert w.get_visible_dialog()
     w.get_visible_dialog().close()

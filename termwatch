@@ -567,6 +567,29 @@ def gauge(width=-1):
     return bar
 
 
+def find_child(w, cls):
+    """The first widget of type cls under w, depth first, or None."""
+    c = w.get_first_child()
+    while c:
+        hit = c if isinstance(c, cls) else find_child(c, cls)
+        if hit:
+            return hit
+        c = c.get_next_sibling()
+    return None
+
+
+def combo(title, labels, selected=0):
+    """An Adw.ComboRow whose list opens on the chosen item. libadwaita's opens on the first one, so the keyboard
+    starts there, and GTK's focus ring (drawn for a few seconds after a key moved the focus) boxes an item you
+    didn't choose."""
+    row = Adw.ComboRow(title=title, model=Gtk.StringList.new(labels), selected=selected)
+    pop = find_child(row, Gtk.Popover)
+    items = pop and find_child(pop, Gtk.ListView)
+    if items:  # a libadwaita built differently: its own behavior
+        pop.connect("map", lambda *_: items.scroll_to(row.get_selected(), Gtk.ListScrollFlags.FOCUS, None))
+    return row
+
+
 def meter(title, used, detail):
     """Title and percentage, the bar under them, then the detail."""
     box, top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4), Gtk.Box()
@@ -4195,7 +4218,7 @@ class Window(Adw.ApplicationWindow):
         sbox = Gtk.Box(spacing=6)
         sbox.append(self.search)
         for icon, tip, older in (("go-up-symbolic", "Older (Enter)", True), ("go-down-symbolic", "Newer", False)):
-            b = Gtk.Button(icon_name=icon, tooltip_text=tip)
+            b = Gtk.Button(icon_name=icon, tooltip_text=tip, focus_on_click=False)  # typing still refines the search
             b.connect("clicked", lambda *_, o=older: self.find(o))
             sbox.append(b)
         self.search_bar = Gtk.SearchBar(child=sbox, show_close_button=True)
@@ -4221,6 +4244,7 @@ class Window(Adw.ApplicationWindow):
         self.set_content(self.toasts)
         self.connect("close-request", self.on_close_request)
         self.connect("notify::is-active", self.on_active)
+        self.connect("notify::focus-widget", self.on_focus)
         Adw.StyleManager.get_default().connect("notify::dark", lambda *_: [t.recolor() for t in self.flat()])
         GLib.timeout_add_seconds(5, self.poll_git)
         self.remote = Remote(self)
@@ -4494,6 +4518,19 @@ class Window(Adw.ApplicationWindow):
                 root.perm = ""
                 self.app.withdraw_notification(root.id)
             self.poll_git()
+
+    def on_focus(self, *_):
+        """The keyboard back to the terminal you look at when a click or a closed menu or dialog leaves it on a
+        button, a tab's row, a closed menu's item or a hidden tab. Keys meant for Claude would press that button,
+        switch tabs or go nowhere, and arrow keys move a focus ring around the window."""
+        def stray():  # the Find bar and dialogs may take it before they show; menus and terminals must be shown
+            f = self.get_focus()
+            return f and self.current and self.stack.get_visible_child_name() == "tabs" and not (
+                f.is_ancestor(self.search_bar) or f.get_ancestor(Adw.Dialog)
+                or f.get_mapped() and (isinstance(f, Vte.Terminal) or f.get_ancestor(Gtk.Popover)))
+        if stray():  # once the click or the closing is done
+            GLib.idle_add(lambda: stray() and self.current.term.get_mapped() and self.current.term.grab_focus()
+                          and False)
 
     def poll_git(self):
         if self.is_active():  # nobody looks at an inactive window; catch up when it is focused again
@@ -4837,7 +4874,7 @@ class Window(Adw.ApplicationWindow):
         copies.set_subtitle("The same first message, each copy in its own worktree, side by side in the grid")
         name = Adw.EntryRow(title="Tab name (optional)")
         prompt = Adw.EntryRow(title="First message (optional)")
-        combos = [Adw.ComboRow(title=title, model=Gtk.StringList.new([label for _, label in choices]))
+        combos = [combo(title, [label for _, label in choices])
                   for title, choices in (("Model", MODELS), ("Permissions", MODES), ("Effort", EFFORTS))]
         page = Adw.PreferencesPage()
         for rows in ((where, worktree, copies), (name, *combos), (prompt,)):
@@ -5119,8 +5156,7 @@ class App(Adw.Application):
         font.connect("notify::font-desc", lambda b, _: w.set_font(b.get_font_desc()))
         font_row = Adw.ActionRow(title="Font and size", subtitle="A Nerd Font also shows icons")
         font_row.add_suffix(font)
-        theme = Adw.ComboRow(title="Theme", model=Gtk.StringList.new([t[1] for t in THEMES]),
-                             selected=[t[0] for t in THEMES].index(w.theme))
+        theme = combo("Theme", [t[1] for t in THEMES], [t[0] for t in THEMES].index(w.theme))
         theme.connect("notify::selected", lambda r, _: w.set_theme(THEMES[r.get_selected()][0]))
         sound = Adw.SwitchRow(title="Notification sound", subtitle="When Claude asks, needs permission or finishes",
                               active=self.sound_on())
