@@ -1154,7 +1154,12 @@ button, input, select, textarea { font: inherit; color: inherit; }
 button { min-height: 44px; padding: 0 var(--s4); background: var(--fill); border: 0; border-radius: 22px;
   touch-action: manipulation; cursor: pointer; }
 button:disabled { opacity: .35; }
-:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+/* A ring shows where Tab took you, never where a tap left focus: WebKit counts a tapped picker or text box,
+   and the menu's first item, as focus-visible. The app sets .keys on Tab and drops it on a touch. */
+:focus-visible { outline: none; }
+.keys :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.keys :is(button.row, .open, .file, .menu button, .group textarea, #login .group input, #keys button,
+  .diff button):focus-visible { outline-offset: -2px; }  /* inside: the list or the scrolling row would cut it off */
 .prominent { background: var(--blue); color: #FFFFFF; font-weight: 600; }
 .big { min-height: 50px; border-radius: 25px; }
 .glass { background: var(--glass); box-shadow: var(--glass-edge); color: var(--label);
@@ -1206,7 +1211,7 @@ button.row:active, .open:active { background: var(--press); }
 .popup .value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* The whole row opens the picker; the row shows what is picked. */
 .row > select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; font-size: 17px; }
-.row:has(> select:focus-visible) { outline: 2px solid var(--blue); outline-offset: -2px; }
+.keys .row:has(> select:focus-visible) { outline: 2px solid var(--blue); outline-offset: -2px; }
 input[type="checkbox"] { margin: 0; accent-color: var(--green); }  /* iOS draws its own switch: <input switch> */
 .group textarea { display: block; width: 100%; min-height: 110px; padding: 14px var(--s4); background: none; border: 0;
   font-size: 17px; line-height: 22px; resize: vertical; }
@@ -1218,7 +1223,7 @@ input[type="checkbox"] { margin: 0; accent-color: var(--green); }  /* iOS draws 
 .seg > [aria-pressed="true"], .seg > label:has(:checked) { background: var(--seg-on); font-weight: 600;
   box-shadow: 0 2px 10px rgba(0, 0, 0, .08); }
 .seg input { position: absolute; opacity: 0; pointer-events: none; }
-.seg > label:has(:focus-visible) { outline: 2px solid var(--blue); }
+.keys .seg > label:has(:focus-visible) { outline: 2px solid var(--blue); }
 
 #login { justify-content: center; padding: var(--s6) var(--s4); }
 #login form { display: flex; flex-direction: column; gap: var(--s4); width: 100%; max-width: 400px; margin: 0 auto;
@@ -2718,6 +2723,9 @@ if (vv) {
 document.addEventListener("touchmove", (e) => {  // dragging the header or the keys doesn't pull the page
   if (!e.target.closest(".scroller, #scroll, #keys, #msg")) e.preventDefault();
 }, {passive: false});
+// Focus rings only for a keyboard: Tab turns them on, a touch or a click off again.
+addEventListener("keydown", (e) => e.key === "Tab" && document.documentElement.classList.add("keys"), true);
+addEventListener("pointerdown", () => document.documentElement.classList.remove("keys"), true);
 for (const s of document.querySelectorAll(".scroller")) {  // the bar's title once the large title scrolled away
   s.addEventListener("scroll", () => s.parentElement.classList.toggle("scrolled", s.scrollTop > 40), {passive: true});
 }
