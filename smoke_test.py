@@ -630,7 +630,12 @@ def check():
     w.search.set_text("x")
     w.find(None)
     w.find(False)
-    w.set_theme("dark")
+    w.set_theme("dark-blue")  # libadwaita's dark stylesheet in our colors, over any GTK theme; the terminals too
+    assert cv.Adw.StyleManager.get_default().get_dark() and cv.palette(w.theme) is cv.PALETTES["dark-blue"]
+    reset, base, colors, mine = (p.to_string() for p in app.looks)
+    assert "windowcontrols" in base and "rgb(16,27,45)" in colors and ".tile-title" in mine and "inherit" in reset
+    w.set_theme("dark")  # yours, GTK theme and all
+    assert not any(p.to_string().strip() for p in app.looks)
     w.set_font(Pango.FontDescription.from_string("Monospace 12"))
     w.close_tab(b)
     assert b not in w.tabs

@@ -292,8 +292,33 @@ NEEDS_YOU = ("", "permission_prompt", "worker_permission_prompt", "elicitation_d
              "agent_needs_input", "push_notification", "quota_auto_resume_stale")
 COLORS = [("none", "No color"), ("red", "Red"), ("orange", "Orange"), ("green", "Green"),
           ("blue", "Blue"), ("purple", "Purple")]
-THEMES = [("system", "System", Adw.ColorScheme.DEFAULT), ("dark", "Dark", Adw.ColorScheme.FORCE_DARK),
-          ("light", "Light", Adw.ColorScheme.FORCE_LIGHT)]
+THEMES = [("system", "System", Adw.ColorScheme.DEFAULT), ("light", "Light", Adw.ColorScheme.FORCE_LIGHT),
+          ("light-blue", "Light Blue", Adw.ColorScheme.FORCE_LIGHT), ("dark", "Dark", Adw.ColorScheme.FORCE_DARK),
+          ("dark-blue", "Dark Blue", Adw.ColorScheme.FORCE_DARK)]
+# Termwatch's own looks (Light and the blue ones): libadwaita's stylesheet, with these colors in place of its
+# defaults, over whatever a GTK theme in ~/.config/gtk-4.0 drew. System and Dark leave the look to GTK.
+_ink, _snow = "#13243B", "#E4ECF7"
+THEME_COLORS = {
+    "light": {},
+    "light-blue": {
+        "window_bg_color": "#EDF4FC", "window_fg_color": _ink, "view_bg_color": "#F8FBFF", "view_fg_color": _ink,
+        "headerbar_bg_color": "#E2EDFA", "headerbar_fg_color": _ink, "headerbar_backdrop_color": "#EDF4FC",
+        "sidebar_bg_color": "#E4EEFA", "sidebar_fg_color": _ink, "sidebar_backdrop_color": "#EAF1FA",
+        "secondary_sidebar_bg_color": "#E9F1FB", "secondary_sidebar_fg_color": _ink,
+        "secondary_sidebar_backdrop_color": "#EEF4FB", "card_bg_color": "#FFFFFF", "card_fg_color": _ink,
+        "dialog_bg_color": "#EDF4FC", "dialog_fg_color": _ink, "popover_bg_color": "#F8FBFF",
+        "popover_fg_color": _ink, "accent_bg_color": "#2F7BE5", "accent_fg_color": "#FFFFFF",
+        "accent_color": "#1E64C8"},
+    "dark-blue": {
+        "window_bg_color": "#101B2D", "window_fg_color": _snow, "view_bg_color": "#0C1524", "view_fg_color": _snow,
+        "headerbar_bg_color": "#16243B", "headerbar_fg_color": _snow, "headerbar_backdrop_color": "#101B2D",
+        "sidebar_bg_color": "#132136", "sidebar_fg_color": _snow, "sidebar_backdrop_color": "#111D30",
+        "secondary_sidebar_bg_color": "#111E32", "secondary_sidebar_fg_color": _snow,
+        "secondary_sidebar_backdrop_color": "#101B2D", "card_bg_color": "rgba(130, 170, 230, .08)",
+        "card_fg_color": _snow, "dialog_bg_color": "#16243B", "dialog_fg_color": _snow,
+        "popover_bg_color": "#1A2A44", "popover_fg_color": _snow, "accent_bg_color": "#3B82F6",
+        "accent_fg_color": "#FFFFFF", "accent_color": "#7FB0FF"},
+}
 
 PALETTES = {  # fg, bg, 16 ANSI colors
     "dark": ("#ECEAE3", "#191918", [
@@ -302,7 +327,35 @@ PALETTES = {  # fg, bg, 16 ANSI colors
     "light": ("#222220", "#FBFAF7", [
         "#222220", "#B3372E", "#4E7A2A", "#8A6410", "#2D5F9A", "#8A3F8C", "#1F7A72", "#B8B5AC",
         "#6B6963", "#D0493F", "#5E9334", "#A87A12", "#3A74B8", "#A24FA5", "#26928A", "#ECEAE3"]),
+    "light-blue": ("#13243B", "#F5F9FE", [
+        "#13243B", "#B3372E", "#3F7A2A", "#8A6410", "#1F5FAE", "#8A3F8C", "#12788A", "#B4C2D6",
+        "#5D6E87", "#D0493F", "#4F9334", "#A87A12", "#2F74CF", "#A24FA5", "#1A91A6", "#E4ECF7"]),
+    "dark-blue": ("#DCE6F5", "#0C1524", [
+        "#1B2840", "#F07067", "#8CC97A", "#E8BE63", "#6CAAF5", "#C99AE0", "#5FC8D2", "#C8D3E3",
+        "#4F6283", "#FF8F86", "#A6DD94", "#F5D485", "#93C3FF", "#DDB6F0", "#86DDE4", "#FFFFFF"]),
 }
+
+
+def palette(theme):
+    """A terminal's colors: the blue themes' own, else light or dark as the window is."""
+    return PALETTES.get(theme) or PALETTES["dark" if Adw.StyleManager.get_default().get_dark() else "light"]
+
+
+ADW_STYLES = "/org/gnome/Adwaita/styles/"
+# What a GTK theme may set where libadwaita sets nothing: back to GTK's own defaults, fonts aside.
+THEME_RESET = ("* { color: inherit; background: none; border: none; border-radius: 0; box-shadow: none; outline: none; "
+               "text-shadow: none; -gtk-icon-shadow: none; opacity: 1; margin: 0; padding: 0; min-width: 0; "
+               "min-height: 0; transition: none; }")
+
+
+def theme_css(theme):
+    """A theme's colors in place of libadwaita's defaults: named colors up to 1.5, CSS variables after."""
+    colors = THEME_COLORS.get(theme)
+    if not colors:
+        return ""
+    if (Adw.get_major_version(), Adw.get_minor_version()) >= (1, 6):
+        return ":root {" + "".join(f" --{k.replace('_', '-')}: {v};" for k, v in colors.items()) + " }"
+    return "".join(f"@define-color {k} {v};\n" for k, v in colors.items())
 
 CSS = """
 vte-terminal { padding: 6px 10px; }
@@ -3941,7 +3994,7 @@ class Tab:
         self.menu.popup()
 
     def recolor(self):
-        fg, bg, pal = PALETTES["dark" if Adw.StyleManager.get_default().get_dark() else "light"]
+        fg, bg, pal = palette(self.win.theme)
         self.term.set_colors(rgba(fg), rgba(bg), [rgba(c) for c in pal])
 
     def on_commit(self, *_):
@@ -3991,7 +4044,7 @@ class Changes(Adw.Window):
         t.set_scrollback_lines(-1)  # the whole diff
         t.set_font(tab.win.font)
         t.set_font_scale(tab.win.zoom)
-        fg, bg, pal = PALETTES["dark" if Adw.StyleManager.get_default().get_dark() else "light"]
+        fg, bg, pal = palette(tab.win.theme)
         t.set_colors(rgba(fg), rgba(bg), [rgba(c) for c in pal])
         ask = Gtk.Button(label="Ask Claude About Selection", css_classes=["suggested-action"], sensitive=False,
                          tooltip_text="Pastes the selected lines into the Claude tab, so you can add your question")
@@ -4521,7 +4574,10 @@ class Window(Adw.ApplicationWindow):
     def set_theme(self, key):
         self.theme = key
         Adw.StyleManager.get_default().set_color_scheme(next(s for k, _, s in THEMES if k == key))
+        self.app.style(key)
         if self.get_realized():  # not while the window is being built
+            for t in self.flat():  # light and Light Blue are both light: no notify::dark between them
+                t.recolor()
             self.save()
 
     # --- hooks and notifications ---
@@ -4879,12 +4935,37 @@ class App(Adw.Application):
     def sound_on(self):
         return self.lookup_action("sound").get_state().get_boolean()
 
+    def style(self, theme):
+        """Termwatch's own look for Light and the blue themes, whatever GTK theme you have; System and Dark keep
+        yours. Called after the theme set libadwaita's light or dark style."""
+        reset, base, colors, mine = self.looks
+        dark = Adw.StyleManager.get_default().get_dark()
+        try:
+            defaults = Gio.resources_lookup_data(ADW_STYLES + ("defaults-dark.css" if dark else "defaults-light.css"),
+                                                 0).get_data().decode()
+            Gio.resources_lookup_data(ADW_STYLES + "base.css", 0)
+        except GLib.Error:  # a libadwaita that keeps its stylesheet elsewhere: only the terminals change
+            theme = "system"
+        if theme not in THEME_COLORS:
+            for provider in self.looks:
+                provider.load_from_string("")
+            return
+        reset.load_from_string(THEME_RESET)
+        base.load_from_resource(ADW_STYLES + "base.css")
+        colors.load_from_string(defaults + theme_css(theme))
+        mine.load_from_string(CSS)
+
     def do_startup(self):
         Adw.Application.do_startup(self)
         css = Gtk.CssProvider()
         css.load_from_string(CSS)
-        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
-                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        display = Gdk.Display.get_default()
+        Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        # Termwatch's own looks, above ~/.config/gtk-4.0/gtk.css (USER): a reset, libadwaita's stylesheet and our
+        # colors, and our CSS again on top, as it is over libadwaita normally. Empty under System and Dark.
+        self.looks = [Gtk.CssProvider() for _ in range(4)]
+        for provider, above in zip(self.looks, (1, 2, 2, 3)):
+            Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + above)
         self.term_menu = Gio.Menu()
         self.term_menu.append("Copy", "app.copy")
         self.term_menu.append("Paste", "app.paste")

@@ -93,7 +93,7 @@ Termwatch puts every session in one window, shows which ones are working, waitin
 - Closed a tab by mistake? The toast has **Reopen**.
 - Plain shell tabs, and from any tab's menu a terminal in its folder or a pull request (GitHub CLI).
 - Rename, pin, color and drag tabs.
-- A proper terminal: VTE (the engine behind GNOME Terminal), Nerd Font by default, search, `Shift+Enter` for newlines, drop a file to paste its path, `Ctrl+click` links, light and dark themes.
+- A proper terminal: VTE (the engine behind GNOME Terminal), Nerd Font by default, search, `Shift+Enter` for newlines, drop a file to paste its path, `Ctrl+click` links, and five themes: System, Light, Light Blue, Dark and Dark Blue. Light and the blue ones look the same whatever GTK theme you have; System and Dark keep yours.
 
 ## Install
 
