@@ -19,6 +19,7 @@
 <p align="center">
   <a href="#install">Install</a> ·
   <a href="#features">Features</a> ·
+  <a href="#phone-access">Phone access</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#faq">FAQ</a>
 </p>
@@ -77,6 +78,13 @@ Termwatch puts every session in one window, shows which ones are working, waitin
 - **Quick switcher** (`Ctrl+Shift+K`): type part of a name to jump to an open tab or resume a recent conversation from any folder.
 - **Changes** (`Ctrl+Shift+D`): the tab's uncommitted git diff in its own window, refreshed after every turn. Select lines and **Ask Claude About Selection** pastes them into the conversation.
 - The start screen lets you restore last time's tabs or resume a recent conversation before anything runs.
+
+### Your tabs on your phone
+
+- Turn on **Phone access** and add Termwatch to your phone's home screen: which tabs work, wait or are done, each tab's and agent's conversation, Allow or Deny, and messages you type to Claude. It looks and feels like an iOS app, in light and dark.
+- A push notification on your phone when Claude asks for something or finishes, once you've left the computer, and not in your quiet hours. Also when a plan limit passes 90% and when it resets.
+- Swipe a tab for Mute, Close or Allow, hold it to rename it, and look through a tab's uncommitted changes, discard them or commit them. Send Claude a photo or screenshot. Sign in with Face ID.
+- Behind your own HTTPS server and a password. See [Phone access](#phone-access).
 
 ### And the rest
 
@@ -153,6 +161,93 @@ The first time you open a tab, run `/login` in it and sign in with your Claude a
 - `termwatch ~/project-a ~/project-b` skips the start screen and opens a Claude tab in each folder, next to last time's tabs.
 - If `claude` fails (for example, a conversation that can no longer be resumed), the tab stays open with the error. Press Enter to start it again.
 
+## Phone access
+
+Follow and answer your tabs from your phone while Termwatch runs on your computer. Termwatch serves the page on `127.0.0.1` only. Your phone reaches it over HTTPS through your own server and an SSH tunnel, so no port on your computer is open to the internet.
+
+```
+phone ──HTTPS──▶ your server (Caddy or nginx) ──SSH tunnel──▶ Termwatch on 127.0.0.1:8765
+```
+
+1. In **Preferences → Phone access**, set a password of at least 12 characters and turn on **Web access**. Whoever knows the password can type into your Claude tabs, so make it long.
+2. Give the tunnel its own SSH key, one that can do nothing but this forward. On your computer:
+
+   ```sh
+   ssh-keygen -t ed25519 -N "" -f ~/.ssh/termwatch_tunnel
+   ssh -i ~/.ssh/termwatch_tunnel you@example.com exit   # once, to accept the server's host key
+   ```
+
+   On the server, add `~/.ssh/termwatch_tunnel.pub` to `~/.ssh/authorized_keys` with these options in front of it. They let the key open this one port and nothing else: no shell, no commands.
+
+   ```
+   command="/bin/false",restrict,port-forwarding,permitlisten="127.0.0.1:8765" ssh-ed25519 AAAA… you@computer
+   ```
+
+   Check that nothing on the server uses the port yet: `ss -ltn | grep 8765` should print nothing. If something does, pick another port in Preferences and use it everywhere below.
+
+   So that the server notices a tunnel that died with your computer's sleep and frees its port within a minute and a half, add `/etc/ssh/sshd_config.d/keepalive.conf` on the server and reload SSH (`sudo sshd -t && sudo systemctl reload ssh`, or `sshd` outside Debian and Ubuntu):
+
+   ```
+   ClientAliveInterval 30
+   ClientAliveCountMax 3
+   ```
+
+3. Keep the tunnel up with a systemd user service on your computer, `~/.config/systemd/user/termwatch-tunnel.service`:
+
+   ```ini
+   [Unit]
+   Description=SSH tunnel for Termwatch's phone access
+
+   [Service]
+   ExecStart=/usr/bin/ssh -N -i %h/.ssh/termwatch_tunnel -o IdentitiesOnly=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -R 127.0.0.1:8765:127.0.0.1:8765 you@example.com
+   Restart=always
+   RestartSec=10
+
+   [Install]
+   WantedBy=default.target
+   ```
+
+   ```sh
+   systemctl --user enable --now termwatch-tunnel
+   ```
+
+4. Serve it on a subdomain of yours. With Caddy, which gets the HTTPS certificate by itself:
+
+   ```
+   termwatch.example.com {
+       reverse_proxy 127.0.0.1:8765
+   }
+   ```
+
+   With nginx, add this server, then get a certificate with `sudo certbot --nginx -d termwatch.example.com`:
+
+   ```nginx
+   server {
+       listen 80;
+       server_name termwatch.example.com;
+       location / {
+           proxy_pass http://127.0.0.1:8765;
+           proxy_set_header Host $host;
+       }
+   }
+   ```
+
+5. On an iPhone, open `https://termwatch.example.com` in Safari, tap **Share → Add to Home Screen**, then open Termwatch from the home screen and sign in there. The home screen app keeps its own sign-in, apart from Safari's.
+
+- **Terminal** shows a tab as its terminal does, colors and cursor included, and changes as the tab does; while you scroll back to read, it holds still. It stays current when the tab isn't on screen and while your computer's screen is off. What you type there goes to the tab key by key, as on your computer: Tab completes, Backspace reaches text the tab already had, and the arrows move through Claude's menus and your shell's history. Tap the terminal to bring up the keyboard.
+- **Chat** shows a Claude tab's or an agent's conversation from the transcript Claude Code writes. Claude's Markdown (headings, lists, tables, code) is laid out as on a web page, file edits show as red and green diffs, and a long tool result opens in full with a tap. Here you write a whole message, with your phone's autocorrect, and send it at once.
+- **Changes** (in a git repo) lists the tab's uncommitted files; tap one for its diff. Swipe a file left to **Discard** its changes: back to the last commit, or deleted if it is new. **Commit** commits all of them with the message you type, hooks included.
+- The photo button next to the message field sends Claude a photo or screenshot: the phone makes it smaller, Termwatch saves it in `~/.cache/termwatch/photos` (kept for a week) and puts its path in your message, as dropping a file on a tab does.
+- In the list, swipe a tab left for **Mute** and **Close**, or right for **Allow** while it asks for permission. Hold a tab for **Rename**, **Copy Path**, **Mute** and **Close**. A muted tab sends no notifications.
+- **Close tab** ends a tab's session, after you confirm. Termwatch keeps your last tab open, so the page keeps working.
+- **New session** under the list starts Claude or a terminal on your computer: in the folder of an open tab or a recent conversation, or one you type. Claude starts in Auto permission mode unless you pick another, with your first message if you write one. Your computer keeps showing the tab it showed.
+- Allow and Deny answer only the permission request they came with. If anything else has happened in the conversation since, the page asks you to open the tab and answer there. While Claude asks for permission, the page doesn't send messages or typing, because their Enter would pick Yes.
+- The keys under the conversation answer Claude's questions and menus: a number or the arrows and Enter pick an option, Esc interrupts, Shift+Tab switches the permission mode. Tab completes, ← and → move along the line, and ^C stops a command in a terminal (in Claude, twice quits it).
+- Five wrong passwords in 15 minutes stop all sign-ins with a password for 15 minutes. Setting a new password signs every phone out and turns Face ID off.
+- **Face ID**: in **Settings**, turn on **Sign in with Face ID**. The phone saves a passkey in iCloud Keychain, and from then on the sign-in page asks for Face ID by itself. If you cancel it, or it doesn't work, the password shows, with a button for Face ID again. Termwatch keeps only the passkey's public key; turning it off removes them all.
+- **Notifications**: in the app's **Settings** (the gear), turn on **Allow Notifications** and allow them. Your computer then pushes one when Claude asks for something (a question, a permission request) or finishes, unless Termwatch is open on your phone, which shows it already. Tap one to open that tab; the app icon counts the tabs that need you. **Send test notification** checks the whole way. With **Only When I'm Away** (on unless you turn it off), a notification waits until your computer is locked or nobody has touched it for 2 minutes (on GNOME; elsewhere it goes right away), and goes only if the tab still needs you then. **Quiet Hours** hold them the same way until the hours end. **Usage Limits** tells you when a plan limit passes 90% and when it resets. On iPhone this works only in the app added to the Home Screen (iOS 16.4 or later). The push goes from your computer to Apple's (or Google's, or Mozilla's) push service, encrypted for your phone, so the service can't read it. It needs `python3-cryptography`, which Ubuntu installs by default.
+- Your computer has to be awake.
+
 ## How it works
 
 Termwatch is a single Python file on top of GTK 4, libadwaita and VTE.
@@ -161,7 +256,7 @@ Termwatch is a single Python file on top of GTK 4, libadwaita and VTE.
 claude (in a tab) ──hook──▶ termwatch --hook ──D-Bus──▶ Termwatch ──▶ tab status, notification, agent pane
 ```
 
-- Each Claude tab is started as `claude --settings '<hooks>'`.
+- Each Claude tab is started as `claude --settings '<hooks>'`, through `termwatch --tee`: a small go-between that gives it a terminal of its own and copies what it prints to Termwatch, which keeps a screen of every tab for the phone. (VTE doesn't draw a tab you don't look at, nor anything while the screen is off.)
 - The hooks call `termwatch --hook`, which forwards the event over D-Bus to the running app:
   - `UserPromptSubmit`, `Stop`, `StopFailure`, `Notification` and `PreToolUse` for `AskUserQuestion` drive the tab status and notifications.
   - `SessionStart` tracks the session folder.
@@ -172,12 +267,12 @@ claude (in a tab) ──hook──▶ termwatch --hook ──D-Bus──▶ Term
 - Agent panes follow the transcript that Claude Code writes for every subagent (`~/.claude/projects/…/subagents/agent-<id>.jsonl`).
 - Your `~/.claude/settings.json` is never modified.
 
-State (tabs, grid, font, theme, sound) lives in `~/.config/termwatch/state.json`.
+State (tabs, grid, font, theme, sound) lives in `~/.config/termwatch/state.json`. Phone access settings, the password's scrypt hash, the passkeys' public keys, the key that signs notifications and the phones that take them live in `~/.config/termwatch/remote.json`, readable only by you.
 
 ## FAQ
 
 **Does anything get sent anywhere?**
-No. Termwatch has no network code of its own. Each tab runs the official `claude` CLI, and Termwatch only listens to its hook events over local D-Bus and reads the transcripts Claude Code already writes on your machine. Your name, email and plan, shown in the header bar, are read from `~/.claude.json` and stay there.
+No. Each tab runs the official `claude` CLI, and Termwatch only listens to its hook events over local D-Bus and reads the transcripts Claude Code already writes on your machine. Your name, email and plan, shown in the header bar, are read from `~/.claude.json` and stay there. [Phone access](#phone-access) is off until you turn it on, and even then Termwatch listens on `127.0.0.1` only: the page leaves your computer only through a tunnel you set up yourself.
 
 **Does it change my Claude Code settings?**
 No. The hooks and the status line are passed to each session it starts with `--settings`. Your `~/.claude/settings.json` is never touched, and your own status line still shows: Termwatch runs it for you.
