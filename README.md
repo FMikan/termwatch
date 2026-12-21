@@ -81,6 +81,8 @@ Termwatch puts every session in one window, shows which ones are working, waitin
 
 ### Your tabs on your phone
 
+![The phone app: the tab list in light, a conversation in dark with Allow and Deny, a tab's terminal, and its uncommitted changes](docs/phone.png)
+
 - Turn on **Phone access** and add Termwatch to your phone's home screen: which tabs work, wait or are done, each tab's and agent's conversation, Allow or Deny, and messages you type to Claude. It looks and feels like an iOS app: light or dark like your phone, or Light, Light Blue, Dark or Dark Blue as you pick in Settings.
 - A push notification on your phone when Claude asks for something or finishes, once you've left the computer, and not in your quiet hours. Also when a plan limit passes 90% and when it resets, and when a tab's context passes 85%.
 - Swipe a tab for Mute, Close or Allow, hold it to rename it, and look through a tab's uncommitted changes, discard them or commit them. Send Claude a photo or screenshot. Sign in with Face ID.
