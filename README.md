@@ -293,7 +293,7 @@ Yes. Only the sessions Termwatch starts get its hooks.
 No. It is built on GTK 4, VTE and D-Bus, and runs on Linux desktops (X11 or Wayland).
 
 **Which Claude Code version?**
-A recent one. 0.6.0 is tested with Claude Code 2.1.334. Panes, notifications and meters rely on hooks such as `SubagentStart`, `StopFailure` and `PermissionRequest`, so update `claude` if one of them doesn't show up.
+A recent one. 0.7.0 is tested with Claude Code 2.1.353. Panes, notifications and meters rely on hooks such as `SubagentStart`, `StopFailure` and `PermissionRequest`, so update `claude` if one of them doesn't show up.
 
 ## Contributing
 
