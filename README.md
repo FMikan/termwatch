@@ -275,7 +275,7 @@ State (tabs, grid, font, theme, sound) lives in `~/.config/termwatch/state.json`
 ## FAQ
 
 **Does anything get sent anywhere?**
-No. Each tab runs the official `claude` CLI, and Termwatch only listens to its hook events over local D-Bus and reads the transcripts Claude Code already writes on your machine. Your name, email and plan, shown in the header bar, are read from `~/.claude.json` and stay there. [Phone access](#phone-access) is off until you turn it on, and even then Termwatch listens on `127.0.0.1` only: the page leaves your computer only through a tunnel you set up yourself.
+No. Each tab runs the official `claude` CLI, and Termwatch only listens to its hook events over local D-Bus and reads the transcripts Claude Code already writes on your machine. Your name, email and plan, shown in the header bar, are read from `~/.claude.json` and stay there. [Phone access](#phone-access) is off until you turn it on, and even then Termwatch listens on `127.0.0.1` only: the page leaves your computer only through a tunnel you set up yourself. Phone notifications, if you turn them on, go through your phone's push service (Apple's, Google's or Mozilla's), encrypted so that it can't read them.
 
 **Does it change my Claude Code settings?**
 No. The hooks and the status line are passed to each session it starts with `--settings`. Your `~/.claude/settings.json` is never touched, and your own status line still shows: Termwatch runs it for you.
